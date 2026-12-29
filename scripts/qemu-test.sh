@@ -128,12 +128,18 @@ echo "All required tools present (real kmod verified)."
 
 echo "--- NV11 modalias blacklist check (simulates S10mdev on real GF2 MX) ---"
 modprobe -abq 'pci:v000010DEd00000110sv00000000sd00000000bc03sc00i00' || true
-if lsmod | grep -qE '^(nouveau|rivafb) '; then
-  echo "FAIL: nouveau or rivafb loaded despite blacklist!" >&2
+if lsmod | grep -qE '^(nouveau|rivafb|nv11drm) '; then
+  echo "FAIL: nouveau, rivafb, or nv11drm loaded despite blacklist!" >&2
   lsmod >&2
   exit 1
 fi
-echo "PASS: nouveau & rivafb cleanly blocked by real kmod blacklist."
+modinfo nv11drm >/dev/null || { echo "FAIL: nv11drm.ko not installed in /lib/modules!" >&2; exit 1; }
+echo "PASS: nouveau, rivafb & nv11drm cleanly blocked by real kmod blacklist; nv11drm.ko installed."
+
+echo "--- p3mark live P3 VM smoke test ---"
+command -v p3mark >/dev/null || { echo "FAIL: /usr/bin/p3mark missing!" >&2; exit 1; }
+p3mark --backend sw --scene 1 --width 160 --height 120 --frames 1 --strict-hw --validate --no-hud
+echo "PASS: p3mark executed cleanly inside P3 VM with 0 validator issues."
 
 echo "--- p3-netconsole check ---"
 p3-netconsole 10.0.2.2 6666

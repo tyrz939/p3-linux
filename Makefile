@@ -26,7 +26,7 @@ BR_MAKE = make -C /work/$(BR_DIR) \
 	BR2_EXTERNAL=/work \
 	BR2_DL_DIR=/work/dl
 
-.PHONY: help docker-build fetch-buildroot sync-ssh-key defconfig build kernel sdk \
+.PHONY: help docker-build fetch-buildroot sync-ssh-key defconfig build kernel sdk stack \
         menuconfig linux-menuconfig save-defconfig save-linux-config \
         build-module check-sse2 qemu qemu-iso test ssh deploy-kernel deploy-kexec \
         deploy-mod netconsole-listen flash-ssd clean distclean
@@ -36,6 +36,7 @@ help:
 	@echo ""
 	@echo "Build targets:"
 	@echo "  make build              Full build -> output/images/p3-linux.img + p3-linux.iso"
+	@echo "  make stack              Cross-compile nv11drm.ko, libcelsius (P3) & p3mark-p3"
 	@echo "  make kernel             Fast incremental Linux kernel rebuild (+ re-pack images)"
 	@echo "  make sdk                Export standalone cross-compile toolchain tarball"
 	@echo "  make build-module       Cross-compile out-of-tree module (MODULE=$(MODULE))"
@@ -108,6 +109,11 @@ save-linux-config: fetch-buildroot
 
 build-module:
 	$(DOCKER_RUN) /work/scripts/build-module.sh "$(MODULE)"
+
+stack:
+	$(DOCKER_RUN) /work/scripts/build-module.sh "drivers/nv11drm"
+	$(MAKE) -C celsius CROSS=1 all
+	$(MAKE) -C demos/p3mark CROSS=1 all
 
 check-sse2:
 	$(DOCKER_RUN) /work/scripts/check-no-sse2.sh

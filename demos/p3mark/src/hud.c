@@ -1,0 +1,265 @@
+/* SPDX-License-Identifier: MIT */
+/* The overlay: blended quads and an 8x8 bitmap font, all through the 3D engine. */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "p3mark.h"
+
+/* Classic public-domain 8x8 font, ' ' to '_', least significant bit leftmost. */
+static const uint8_t font8x8[64][8] = {
+	{ 0 }, { 0x18, 0x3c, 0x3c, 0x18, 0x18, 0x00, 0x18, 0x00 },
+	{ 0x36, 0x36 }, { 0x36, 0x36, 0x7f, 0x36, 0x7f, 0x36, 0x36, 0x00 },
+	{ 0x0c, 0x3e, 0x03, 0x1e, 0x30, 0x1f, 0x0c, 0x00 },
+	{ 0x00, 0x63, 0x33, 0x18, 0x0c, 0x66, 0x63, 0x00 },
+	{ 0x1c, 0x36, 0x1c, 0x6e, 0x3b, 0x33, 0x6e, 0x00 }, { 0x06, 0x06, 0x03 },
+	{ 0x18, 0x0c, 0x06, 0x06, 0x06, 0x0c, 0x18, 0x00 },
+	{ 0x06, 0x0c, 0x18, 0x18, 0x18, 0x0c, 0x06, 0x00 },
+	{ 0x00, 0x66, 0x3c, 0xff, 0x3c, 0x66, 0x00, 0x00 },
+	{ 0x00, 0x0c, 0x0c, 0x3f, 0x0c, 0x0c, 0x00, 0x00 },
+	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x06 },
+	{ 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00 },
+	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x00 },
+	{ 0x60, 0x30, 0x18, 0x0c, 0x06, 0x03, 0x01, 0x00 },
+	{ 0x3e, 0x63, 0x73, 0x7b, 0x6f, 0x67, 0x3e, 0x00 },	/* 0 */
+	{ 0x0c, 0x0e, 0x0c, 0x0c, 0x0c, 0x0c, 0x3f, 0x00 },
+	{ 0x1e, 0x33, 0x30, 0x1c, 0x06, 0x33, 0x3f, 0x00 },
+	{ 0x1e, 0x33, 0x30, 0x1c, 0x30, 0x33, 0x1e, 0x00 },
+	{ 0x38, 0x3c, 0x36, 0x33, 0x7f, 0x30, 0x78, 0x00 },
+	{ 0x3f, 0x03, 0x1f, 0x30, 0x30, 0x33, 0x1e, 0x00 },
+	{ 0x1c, 0x06, 0x03, 0x1f, 0x33, 0x33, 0x1e, 0x00 },
+	{ 0x3f, 0x33, 0x30, 0x18, 0x0c, 0x0c, 0x0c, 0x00 },
+	{ 0x1e, 0x33, 0x33, 0x1e, 0x33, 0x33, 0x1e, 0x00 },
+	{ 0x1e, 0x33, 0x33, 0x3e, 0x30, 0x18, 0x0e, 0x00 },
+	{ 0x00, 0x0c, 0x0c, 0x00, 0x00, 0x0c, 0x0c, 0x00 },	/* : */
+	{ 0x00, 0x0c, 0x0c, 0x00, 0x00, 0x0c, 0x0c, 0x06 },
+	{ 0x18, 0x0c, 0x06, 0x03, 0x06, 0x0c, 0x18, 0x00 },
+	{ 0x00, 0x00, 0x3f, 0x00, 0x00, 0x3f, 0x00, 0x00 },
+	{ 0x06, 0x0c, 0x18, 0x30, 0x18, 0x0c, 0x06, 0x00 },
+	{ 0x1e, 0x33, 0x30, 0x18, 0x0c, 0x00, 0x0c, 0x00 },
+	{ 0x3e, 0x63, 0x7b, 0x7b, 0x7b, 0x03, 0x1e, 0x00 },	/* @ */
+	{ 0x0c, 0x1e, 0x33, 0x33, 0x3f, 0x33, 0x33, 0x00 },
+	{ 0x3f, 0x66, 0x66, 0x3e, 0x66, 0x66, 0x3f, 0x00 },
+	{ 0x3c, 0x66, 0x03, 0x03, 0x03, 0x66, 0x3c, 0x00 },
+	{ 0x1f, 0x36, 0x66, 0x66, 0x66, 0x36, 0x1f, 0x00 },
+	{ 0x7f, 0x46, 0x16, 0x1e, 0x16, 0x46, 0x7f, 0x00 },
+	{ 0x7f, 0x46, 0x16, 0x1e, 0x16, 0x06, 0x0f, 0x00 },
+	{ 0x3c, 0x66, 0x03, 0x03, 0x73, 0x66, 0x7c, 0x00 },
+	{ 0x33, 0x33, 0x33, 0x3f, 0x33, 0x33, 0x33, 0x00 },	/* H */
+	{ 0x1e, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x1e, 0x00 },
+	{ 0x78, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1e, 0x00 },
+	{ 0x67, 0x66, 0x36, 0x1e, 0x36, 0x66, 0x67, 0x00 },
+	{ 0x0f, 0x06, 0x06, 0x06, 0x46, 0x66, 0x7f, 0x00 },
+	{ 0x63, 0x77, 0x7f, 0x7f, 0x6b, 0x63, 0x63, 0x00 },
+	{ 0x63, 0x67, 0x6f, 0x7b, 0x73, 0x63, 0x63, 0x00 },
+	{ 0x1c, 0x36, 0x63, 0x63, 0x63, 0x36, 0x1c, 0x00 },
+	{ 0x3f, 0x66, 0x66, 0x3e, 0x06, 0x06, 0x0f, 0x00 },	/* P */
+	{ 0x1e, 0x33, 0x33, 0x33, 0x3b, 0x1e, 0x38, 0x00 },
+	{ 0x3f, 0x66, 0x66, 0x3e, 0x36, 0x66, 0x67, 0x00 },
+	{ 0x1e, 0x33, 0x07, 0x0e, 0x38, 0x33, 0x1e, 0x00 },
+	{ 0x3f, 0x2d, 0x0c, 0x0c, 0x0c, 0x0c, 0x1e, 0x00 },
+	{ 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x3f, 0x00 },
+	{ 0x33, 0x33, 0x33, 0x33, 0x33, 0x1e, 0x0c, 0x00 },
+	{ 0x63, 0x63, 0x63, 0x6b, 0x7f, 0x77, 0x63, 0x00 },
+	{ 0x63, 0x63, 0x36, 0x1c, 0x1c, 0x36, 0x63, 0x00 },	/* X */
+	{ 0x33, 0x33, 0x33, 0x1e, 0x0c, 0x0c, 0x1e, 0x00 },
+	{ 0x7f, 0x63, 0x31, 0x18, 0x4c, 0x66, 0x7f, 0x00 },
+	{ 0x1e, 0x06, 0x06, 0x06, 0x06, 0x06, 0x1e, 0x00 },
+	{ 0x03, 0x06, 0x0c, 0x18, 0x30, 0x60, 0x40, 0x00 },
+	{ 0x1e, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1e, 0x00 },
+	{ 0x08, 0x1c, 0x36, 0x63 }, { 0, 0, 0, 0, 0, 0, 0, 0xff },
+};
+
+#define ATLAS_W		256u
+#define ATLAS_H		128u
+#define SMALL_Y		64u	/* 8x8 glyphs start here, 16x16 ones at the top */
+
+static bool bit(int g, int x, int y)
+{
+	return x >= 0 && y >= 0 && x < 8 && y < 8 && font8x8[g][y] >> x & 1;
+}
+
+/* 16x16 glyphs come from Scale2x, which rounds off the diagonals. */
+static bool scaled(int g, int x, int y)
+{
+	int cx = x / 2, cy = y / 2, sx = x & 1 ? 1 : -1, sy = y & 1 ? 1 : -1;
+	bool p = bit(g, cx, cy), h = bit(g, cx + sx, cy), v = bit(g, cx, cy + sy);
+	bool ho = bit(g, cx - sx, cy), vo = bit(g, cx, cy - sy);
+
+	return h == v && h != vo && v != ho ? h : p;
+}
+
+void pm_hud_init(struct pm_app *a)
+{
+	struct pm_img img = pm_img_new(ATLAS_W, ATLAS_H);
+
+	for (int g = 0; g < 64; g++) {
+		uint32_t col = (uint32_t)g % 16, row = (uint32_t)g / 16;
+
+		for (int i = 0; i < 256; i++) {
+			uint32_t x = (uint32_t)i % 16, y = (uint32_t)i / 16;
+
+			img.px[(row * 16 + y) * ATLAS_W + col * 16 + x] =
+				scaled(g, (int)x, (int)y) ? 0xffffffff : 0x00ffffff;
+			if (x < 8 && y < 8)
+				img.px[(SMALL_Y + row * 8 + y) * ATLAS_W + col * 8 + x] =
+					bit(g, (int)x, (int)y) ? 0xffffffff : 0x00ffffff;
+		}
+	}
+	a->font = pm_texture(a, img, PM_TEX_NOMIP);
+	a->hud_flat = pm_state(a, &(cel_state_desc){ .blend = CEL_BLEND_ALPHA });
+	a->hud_text = pm_state(a, &(cel_state_desc){
+		.blend = CEL_BLEND_ALPHA,
+		.tex = { a->font },
+		.sampler[0] = { .min = CEL_FILTER_NEAREST, .mag = CEL_FILTER_NEAREST },
+	});
+}
+
+struct hud_vtx {
+	float p[3];
+	uint32_t c;
+	float t[2];
+};
+
+struct batch {
+	struct hud_vtx *v;
+	uint32_t off, n, cap;	/* in quads */
+};
+
+static struct batch batch_begin(struct pm_app *a, uint32_t quads)
+{
+	struct batch b = { .cap = quads };
+
+	b.v = pm_stream(a, quads * 4 * sizeof(*b.v), &b.off);
+	return b;
+}
+
+static void quad(struct batch *b, float x, float y, float w, float h, uint32_t top, uint32_t bottom,
+		 float s, float t, float ds, float dt)
+{
+	struct hud_vtx *v = b->v;
+
+	if (b->n == b->cap)
+		return;
+	v[0] = (struct hud_vtx){ { x, y, 0 }, top, { s, t } };
+	v[1] = (struct hud_vtx){ { x + w, y, 0 }, top, { s + ds, t } };
+	v[2] = (struct hud_vtx){ { x + w, y + h, 0 }, bottom, { s + ds, t + dt } };
+	v[3] = (struct hud_vtx){ { x, y + h, 0 }, bottom, { s, t + dt } };
+	b->v += 4;
+	b->n++;
+}
+
+static void batch_draw(struct pm_app *a, const struct batch *b, const struct pm_state *state)
+{
+	const uint32_t stride = sizeof(struct hud_vtx);
+
+	pm_bind(a, state);
+	pm_attrs_off(a);
+	pm_attr(a, CEL_ATTR_POS, a->stream, b->off, stride, CEL_F32x3);
+	pm_attr(a, CEL_ATTR_COLOR, a->stream, b->off + 12, stride, CEL_ARGB8);
+	pm_attr(a, CEL_ATTR_TEX0, a->stream, b->off + 16, stride, CEL_F32x2);
+	cel_draw_arrays(a->cb, CEL_QUADS, 0, b->n * 4);
+	pm_count_draw(a, b->n * 2, b->n * 4, 0);
+}
+
+static float text_width(const char *s, float size)
+{
+	return (float)strlen(s) * size;
+}
+
+/* size is 8 or 16; x and y are whole pixels, so texels map 1:1. */
+static void text(struct batch *b, float x, float y, float size, uint32_t color, const char *s)
+{
+	const float du = size / ATLAS_W, dv = size / ATLAS_H;
+	const float t0 = size > 8 ? 0 : (float)SMALL_Y / ATLAS_H;
+
+	for (; *s; s++, x += size) {
+		int g = toupper((unsigned char)*s) - ' ';
+		float u = (float)(g % 16) * du, v = t0 + (float)(g / 16) * dv;
+
+		if (g <= 0 || g >= 64)
+			continue;
+		quad(b, x + 1, y + 1, size, size, 0xc0000000, 0xc0000000, u, v, du, dv);
+		quad(b, x, y, size, size, color, color, u, v, du, dv);
+	}
+}
+
+void pm_hud(struct pm_app *a, const struct pm_scene *s, uint32_t index, uint32_t frame,
+	    uint32_t frames, double measured_fps)
+{
+	const uint32_t white = 0xfff4f6ff, dim = 0xffa9b4cc, accent = 0xff76e0ff, gold = 0xffffc860;
+	const float W = (float)a->w, H = (float)a->h;
+	/* Small targets get the title only. */
+	const bool full = a->w >= 560, tiny = a->w < 320;
+	const float title = full ? 16 : 8, top = title + 14, bot = full ? 44 : 0;
+	const cel_fog fog = a->fog;
+	const cel_mat4 proj = a->proj;
+	const bool weighting = a->weighting;
+	const struct pm_estimate est = pm_estimate(a);
+	cel_mat4 identity;
+	struct batch b;
+	char line[128];
+
+	cel_mat4_ortho(&a->proj, 0, W, H, 0, -1, 1);
+	a->fog.enable = false;
+	a->weighting = false;
+	pm_pass(a, "hud", PM_CW | PM_CR, 4);
+	cel_mat4_identity(&identity);
+	cel_matrix(a->cb, CEL_MAT_MV0, &identity);
+	a->proj = proj;
+	a->fog = fog;
+	a->weighting = weighting;
+
+	b = batch_begin(a, 16);
+	quad(&b, 0, 0, W, top, 0xd0050812, 0x90080c1c, 0, 0, 0, 0);
+	quad(&b, 0, top, W, 1, accent, accent, 0, 0, 0, 0);
+	quad(&b, 0, top + 1, W, 5, 0x60000000, 0x00000000, 0, 0, 0, 0);
+	if (full) {
+		quad(&b, 0, H - bot, W, bot, 0x90080c1c, 0xd8050812, 0, 0, 0, 0);
+		quad(&b, 0, H - bot - 1, W, 1, 0xff2f6f98, 0xff2f6f98, 0, 0, 0, 0);
+		quad(&b, 8, H - bot + 7, 3, bot - 14, gold, 0xffd05a28, 0, 0, 0, 0);
+	}
+	batch_draw(a, &b, a->hud_flat);
+
+	b = batch_begin(a, 640);
+	if (tiny) {
+		text(&b, 6, 7, 8, white, "P3MARK 2001");
+	} else {
+		float x = 10;
+
+		text(&b, x, 7, title, white, "P3MARK 2001");
+		x += text_width("P3MARK 2001 ", title);
+		text(&b, x, 7, title, dim, "//");
+		x += text_width("// ", title);
+		text(&b, x, 7, title, accent, "NV11 CELSIUS");
+	}
+	if (full) {
+		float y = H - bot + 8;
+
+		snprintf(line, sizeof(line), "TEST %u/4", index + 1);
+		text(&b, W - 10 - text_width(line, 8), 6, 8, gold, line);
+		if (frames > 1)
+			snprintf(line, sizeof(line), "FRAME %u/%u", frame + 1, frames);
+		else
+			snprintf(line, sizeof(line), "%s",
+				 a->info.backend == CEL_BACKEND_SW ? "REFERENCE" : "HARDWARE");
+		text(&b, W - 10 - text_width(line, 8), 17, 8, dim, line);
+
+		snprintf(line, sizeof(line), "%ux%ux32 Z24S8", a->w, a->h);
+		text(&b, 18, y, 8, gold, s->title);
+		text(&b, W - 10 - text_width(line, 8), y, 8, dim, line);
+		text(&b, 18, y + 12, 8, dim, s->tech);
+
+		snprintf(line, sizeof(line), "TRIS %u  LIGHTS %u  PASSES %u  PUSHBUF %u KB", est.tris,
+			 a->active_lights, a->num_passes - 1, (uint32_t)(est.push / 1024));
+		text(&b, 18, y + 23, 8, white, line);
+		/* On hardware the number is real, on the reference a model. */
+		if (a->info.backend != CEL_BACKEND_SW)
+			snprintf(line, sizeof(line), "%.1f FPS", measured_fps);
+		else
+			snprintf(line, sizeof(line), "GF2MX EST. %.0f FPS", est.fps);
+		text(&b, W - 10 - text_width(line, 8), y + 23, 8, accent, line);
+	}
+	batch_draw(a, &b, a->hud_text);
+}

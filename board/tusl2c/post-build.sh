@@ -34,7 +34,23 @@ if [ -s "$REPO_DIR/.ssh_authorized_keys" ]; then
   chmod 600 "$TARGET_DIR/root/.ssh/authorized_keys"
 fi
 
-# 5. Ensure executable bits on overlay init scripts & /usr/sbin helpers
+# 5. Install out-of-tree nv11drm.ko and P3Mark 2001 binary when built
+KVER=$(ls -1 "$TARGET_DIR/lib/modules" 2>/dev/null | head -n 1 || true)
+if [ -n "$KVER" ] && [ -f "$REPO_DIR/drivers/nv11drm/nv11drm.ko" ]; then
+  mkdir -p "$TARGET_DIR/lib/modules/$KVER/extra"
+  cp -f "$REPO_DIR/drivers/nv11drm/nv11drm.ko" "$TARGET_DIR/lib/modules/$KVER/extra/nv11drm.ko"
+  if [ -x "${HOST_DIR}/sbin/depmod" ]; then
+    "${HOST_DIR}/sbin/depmod" -a -b "$TARGET_DIR" "$KVER"
+  fi
+fi
+
+if [ -f "$REPO_DIR/demos/p3mark/p3mark-p3" ]; then
+  mkdir -p "$TARGET_DIR/usr/bin"
+  cp -f "$REPO_DIR/demos/p3mark/p3mark-p3" "$TARGET_DIR/usr/bin/p3mark"
+  chmod 755 "$TARGET_DIR/usr/bin/p3mark"
+fi
+
+# 6. Ensure executable bits on overlay init scripts & /usr/sbin helpers
 chmod +x "$TARGET_DIR/etc/init.d/S01remount-noatime"
 chmod +x "$TARGET_DIR/etc/init.d/S99p3-ready"
 chmod +x "$TARGET_DIR/usr/sbin/p3-"*

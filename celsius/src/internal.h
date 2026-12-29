@@ -1,0 +1,264 @@
+/* SPDX-License-Identifier: MIT */
+/* libcelsius internals shared by the front end and the backends. */
+#ifndef CELSIUS_INTERNAL_H
+#define CELSIUS_INTERNAL_H
+
+#include <errno.h>
+#include <string.h>
+
+#include "celsius/celsius.h"
+#include "celsius/nv11_uapi.h"
+
+#define CEL_ARRAY_SIZE(a)	(sizeof(a) / sizeof((a)[0]))
+#define CEL_ALIGN(x, a)		(((x) + (a) - 1) & ~((__typeof__(x))(a) - 1))
+#define CEL_MIN(a, b)		((a) < (b) ? (a) : (b))
+#define CEL_MAX(a, b)		((a) > (b) ? (a) : (b))
+#define CEL_PRINTF(f, a)	__attribute__((format(printf, f, a)))
+
+static inline uint32_t cel_f2u(float f)
+{
+	uint32_t u;
+
+	memcpy(&u, &f, sizeof(u));
+	return u;
+}
+
+static inline float cel_u2f(uint32_t u)
+{
+	float f;
+
+	memcpy(&f, &u, sizeof(f));
+	return f;
+}
+
+static inline bool cel_is_pot(uint32_t x)
+{
+	return x && !(x & (x - 1));
+}
+
+static inline uint32_t cel_log2(uint32_t x)	/* floor, x > 0 */
+{
+	return 31u - (uint32_t)__builtin_clz(x);
+}
+
+/* ------------------------------------------------------- method streams */
+
+/* A dword that holds a buffer address, for backends whose buffers can move. */
+struct cel_reloc {
+	uint32_t dword;
+	uint32_t delta;
+	cel_buffer *buf;
+	bool write;
+};
+
+struct cel_stream {
+	uint32_t *dw;
+	size_t n, cap;
+	struct cel_reloc *reloc;
+	size_t num_reloc, cap_reloc;
+	int err;		/* sticky */
+};
+
+/*
+ * Make room for n dwords. On failure the stream is marked bad and false comes
+ * back; the caller must then write nothing.
+ */
+bool cel_stream_reserve(struct cel_stream *s, size_t n);
+void cel_stream_add_reloc(struct cel_stream *s, uint32_t dword, cel_buffer *buf,
+			  uint32_t delta, bool write);
+void cel_stream_free(struct cel_stream *s);
+
+static inline void cs_out(struct cel_stream *s, uint32_t v)
+{
+	s->dw[s->n++] = v;
+}
+
+static inline void cs_outf(struct cel_stream *s, float v)
+{
+	s->dw[s->n++] = cel_f2u(v);
+}
+
+static inline void cs_outfv(struct cel_stream *s, const float *v, size_t n)
+{
+	memcpy(&s->dw[s->n], v, n * sizeof(*v));
+	s->n += n;
+}
+
+static inline void cs_mthd(struct cel_stream *s, uint32_t subc, uint32_t mthd, uint32_t count)
+{
+	cs_out(s, NV06C_METHOD_INC(subc, mthd, count));
+}
+
+/* One method, one value. */
+static inline void cs_set(struct cel_stream *s, uint32_t subc, uint32_t mthd, uint32_t v)
+{
+	cs_mthd(s, subc, mthd, 1);
+	cs_out(s, v);
+}
+
+void cs_addr(struct cel_stream *s, cel_buffer *buf, uint32_t delta, bool write);
+
+/* -------------------------------------------------------------- objects */
+
+struct cel_buffer {
+	cel_device *dev;
+	cel_domain domain;
+	size_t size;
+	uint32_t offset;	/* inside the VRAM or AGP DMA object */
+	uint32_t handle;	/* GEM, or 0 */
+	void *map;
+	size_t map_size;	/* DRM backends: size after rounding up */
+	uint32_t index;		/* scratch: slot in the submit being built */
+	uint32_t index_serial;
+};
+
+struct cel_texture {
+	cel_device *dev;
+	cel_texture_desc desc;
+	cel_buffer *buf;
+	bool owns_buf;
+	uint32_t pitch;			/* RECT only */
+	uint32_t face_size;		/* bytes from one cube face to the next */
+	uint32_t level_offset[12];
+	/*
+	 * Swizzled copy of level 0 in cached memory, so that filtering mipmaps
+	 * need not read write-combined memory. Lives from the upload of level 0
+	 * until the other levels are generated or uploaded.
+	 */
+	uint8_t *shadow[6];
+};
+
+struct cel_target {
+	cel_device *dev;
+	cel_target_desc desc;
+	cel_buffer *color, *zeta;
+	uint32_t color_pitch, zeta_pitch;
+};
+
+/* What a command buffer has to remember about the state it bound. */
+struct cel_state_info {
+	uint32_t color_material;
+	bool lighting;
+	bool needs_normal_matrix;	/* lighting, or texgen from the eye normal */
+	bool uses_depth, uses_stencil;
+	cel_buffer *tex[2];		/* what TX_OFFSET points at; NULL = unit off */
+};
+
+struct cel_state {
+	cel_device *dev;
+	struct cel_stream s;
+	struct cel_state_info info;
+};
+
+/* ------------------------------------------------------------- backends */
+
+/* How a buffer will be used, so a backend can program a tile region. */
+struct cel_buffer_hint {
+	uint32_t tile_pitch;	/* 0 = linear */
+	uint32_t cpp;
+	bool zeta;
+};
+
+struct cel_backend_ops {
+	cel_backend id;
+	const char *name;
+	int (*open)(cel_device *dev, const cel_device_desc *desc);
+	void (*close)(cel_device *dev);
+	/* Fill offset, handle and map for buf->domain / buf->size. */
+	int (*buffer_init)(cel_device *dev, cel_buffer *buf, const struct cel_buffer_hint *hint);
+	void (*buffer_fini)(cel_device *dev, cel_buffer *buf);
+	/* Execute s, then signal fence. Fence 0: execute s and signal nothing. */
+	int (*submit)(cel_device *dev, const struct cel_stream *s, uint32_t fence);
+	int (*wait)(cel_device *dev, uint32_t fence, int64_t timeout_ns);
+};
+
+struct cel_device {
+	const struct cel_backend_ops *ops;
+	void *priv;
+	cel_device_desc desc;
+	cel_device_info info;
+	cel_frame_stats stats;
+	int drm_fd;
+	bool needs_relocs;
+	uint32_t fence;		/* last one issued */
+	bool unfenced;		/* work was flushed after it */
+	uint32_t hw_serial;	/* counts command buffer streams, see cmdbuf.c */
+	char err[256];
+};
+
+extern const struct cel_backend_ops cel_backend_sw;
+extern const struct cel_backend_ops cel_backend_nv11drm;
+extern const struct cel_backend_ops cel_backend_nouveau;
+
+/* Record a message for cel_last_error() and return err. */
+int cel_set_error(cel_device *dev, int err, const char *fmt, ...) CEL_PRINTF(3, 4);
+
+int cel_buffer_create_hinted(cel_device *dev, size_t size, cel_domain domain,
+			     const struct cel_buffer_hint *hint, cel_buffer **out);
+/*
+ * Submit without validation or a command buffer. With fence == NULL the work
+ * stays unfenced until the next submit or cel_wait_idle().
+ */
+int cel_device_submit(cel_device *dev, const struct cel_stream *s, uint32_t *fence);
+
+static inline uint32_t cel_dma_handle(cel_domain domain)
+{
+	return domain == CEL_BUF_AGP ? NV11_HANDLE_DMA_AGP : NV11_HANDLE_DMA_VRAM;
+}
+
+/* Smallest pitch >= bytes that a hardware tile region accepts. */
+uint32_t cel_tile_pitch(uint32_t bytes);
+uint32_t cel_format_cpp(cel_format f);	/* bytes per texel; 0 for DXT and NONE */
+
+/* Bind objects and set all state no other call touches. */
+void cel_emit_init(struct cel_stream *s);
+
+/* ----------------------------------------------------- pushbuffer ring */
+
+/*
+ * Single-producer ring in GPU-visible memory, shared by the SW and nv11drm
+ * backends. Positions are dword indices into map.
+ */
+struct cel_ring {
+	uint32_t *map;
+	uint32_t base;		/* offset of map[0] in the pushbuffer DMA object */
+	uint32_t size;		/* dwords */
+	uint32_t cur;
+	/*
+	 * GET when last looked at. The GPU only ever moves away from it, so the
+	 * space it promises is there; get(), an uncached read, can wait until
+	 * that runs out.
+	 */
+	uint32_t cached_get;
+	void *priv;
+	uint32_t (*get)(struct cel_ring *r);
+	void (*kick)(struct cel_ring *r, uint32_t put);
+	/* Called while waiting for space. Non-zero gives up. */
+	int (*stall)(struct cel_ring *r);
+};
+
+/*
+ * Copy a stream plus, unless fence is 0, SET_REFERENCE(fence). Kicks once,
+ * or once per chunk if the stream has to be split (at packet borders).
+ */
+int cel_ring_submit(struct cel_ring *r, const uint32_t *dw, size_t n, uint32_t fence);
+
+/* ------------------------------------------------------- DRM syscalls */
+
+/* Indirection so that tests can stand in for the kernel. */
+#define CEL_MAP_FAILED ((void *)-1)	/* MAP_FAILED */
+struct cel_drm_sys {
+	int (*open)(const char *path);
+	int (*close)(int fd);
+	int (*ioctl)(int fd, unsigned long request, void *arg);
+	void *(*mmap)(int fd, size_t size, uint64_t offset);
+	int (*munmap)(void *p, size_t size);
+};
+extern struct cel_drm_sys cel_drm;
+
+/* Open desc->drm_path, or the first card, whose driver is called `driver`. */
+int cel_drm_open(const cel_device_desc *desc, const char *driver);
+/* ioctl() that restarts on EINTR/EAGAIN; 0 or -errno. */
+int cel_drm_ioctl(int fd, unsigned long request, void *arg);
+
+#endif /* CELSIUS_INTERNAL_H */

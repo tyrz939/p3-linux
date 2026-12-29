@@ -7,10 +7,19 @@
 /.ssh_host_*
 *.img
 *.iso
+
+# Kernel module build artifacts
 *.ko
 *.o
-*.mod*
+*.mod
+*.mod.*
 *.order
 *.symvers
 .*.cmd
 .tmp_versions/
+
+# Userspace library & demo build artifacts
+/celsius/build/
+/demos/p3mark/build/
+/demos/p3mark/p3mark
+/demos/p3mark/p3mark-p3
