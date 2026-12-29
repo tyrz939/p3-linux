@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Procedural images: noise, DXT1 compression, normal and cube maps. */
+/* Procedural images: noise, DXT compression, normal and cube maps. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -117,11 +117,62 @@ static vec3 from565(uint32_t v)
 	return v3((float)(v >> 11) / 31, (float)(v >> 5 & 63) / 63, (float)(v & 31) / 31);
 }
 
-/* Fit the end points along the block's principal axis. */
-static void dxt1_block(const vec3 px[16], uint8_t out[8])
+/* Nearest of the four colours between the end points, two bits per texel. */
+static uint32_t dxt_indices(const vec3 px[16], uint32_t e0, uint32_t e1, float *error)
 {
-	vec3 mean = v3(0, 0, 0), axis = v3(0.58f, 0.6f, 0.55f), pal[4];
-	float c[6] = { 0 }, lo = 1e9f, hi = -1e9f;
+	const vec3 a = from565(e0), b = from565(e1);
+	const vec3 pal[4] = { a, b, vlerp(a, b, 1 / 3.0f), vlerp(a, b, 2 / 3.0f) };
+	uint32_t bits = 0;
+
+	*error = 0;
+	for (int i = 0; i < 16; i++) {
+		uint32_t best = 0;
+		float bd = 1e9f;
+
+		for (uint32_t k = 0; k < 4; k++) {
+			vec3 d = vsub(px[i], pal[k]);
+			float e = vdot(d, d);
+
+			if (e < bd) {
+				bd = e;
+				best = k;
+			}
+		}
+		bits |= best << 2 * i;
+		*error += bd;
+	}
+	return bits;
+}
+
+/* Least squares: the end points that suit the given indices best. */
+static bool dxt_refit(const vec3 px[16], uint32_t bits, vec3 *e0, vec3 *e1)
+{
+	static const float share[4] = { 1, 0, 2 / 3.0f, 1 / 3.0f };	/* of e0 */
+	float aa = 0, ab = 0, bb = 0, det;
+	vec3 ax = v3(0, 0, 0), bx = v3(0, 0, 0);
+
+	for (int i = 0; i < 16; i++) {
+		const float a = share[bits >> 2 * i & 3], b = 1 - a;
+
+		aa += a * a;
+		ab += a * b;
+		bb += b * b;
+		ax = vmad(ax, px[i], a);
+		bx = vmad(bx, px[i], b);
+	}
+	det = aa * bb - ab * ab;
+	if (det < 1e-4f)
+		return false;
+	*e0 = vmul(vsub(vmul(ax, bb), vmul(bx, ab)), 1 / det);
+	*e1 = vmul(vsub(vmul(bx, aa), vmul(ax, ab)), 1 / det);
+	return true;
+}
+
+/* End points along the block's principal axis, then refined for their indices. */
+static void dxt_color_block(const vec3 px[16], uint8_t out[8])
+{
+	vec3 mean = v3(0, 0, 0), axis = v3(0.58f, 0.6f, 0.55f), a, b;
+	float c[6] = { 0 }, lo = 1e9f, hi = -1e9f, error = 0;
 	uint32_t e0, e1, bits = 0;
 
 	for (int i = 0; i < 16; i++)
@@ -153,32 +204,29 @@ static void dxt1_block(const vec3 px[16], uint8_t out[8])
 	}
 	e0 = to565(vmad(mean, axis, hi));
 	e1 = to565(vmad(mean, axis, lo));
-	if (e0 < e1) {
+	if (e0 != e1)
+		bits = dxt_indices(px, e0, e1, &error);
+	for (int k = 0; k < 3 && e0 != e1 && dxt_refit(px, bits, &a, &b); k++) {
+		const uint32_t n0 = to565(a), n1 = to565(b);
+		float e;
+		uint32_t better;
+
+		if (n0 == n1)
+			break;
+		better = dxt_indices(px, n0, n1, &e);
+		if (e >= error)
+			break;
+		e0 = n0;
+		e1 = n1;
+		bits = better;
+		error = e;
+	}
+	if (e0 < e1) {	/* e0 > e1 selects the four-colour mode of DXT1 */
 		uint32_t t = e0;
 
 		e0 = e1;
 		e1 = t;
-	}
-	if (e0 != e1) {		/* e0 > e1 selects the four-colour mode */
-		pal[0] = from565(e0);
-		pal[1] = from565(e1);
-		pal[2] = vlerp(pal[0], pal[1], 1 / 3.0f);
-		pal[3] = vlerp(pal[0], pal[1], 2 / 3.0f);
-		for (int i = 0; i < 16; i++) {
-			uint32_t best = 0;
-			float bd = 1e9f;
-
-			for (uint32_t k = 0; k < 4; k++) {
-				vec3 d = vsub(px[i], pal[k]);
-				float e = vdot(d, d);
-
-				if (e < bd) {
-					bd = e;
-					best = k;
-				}
-			}
-			bits |= best << 2 * i;
-		}
+		bits ^= 0x55555555;	/* 0 <-> 1, 2 <-> 3 */
 	}
 	out[0] = (uint8_t)e0;
 	out[1] = (uint8_t)(e0 >> 8);
@@ -188,20 +236,90 @@ static void dxt1_block(const vec3 px[16], uint8_t out[8])
 		out[4 + i] = (uint8_t)(bits >> 8 * i);
 }
 
-static void dxt1_encode(const uint32_t *px, uint32_t w, uint32_t h, uint8_t *out)
+/* Eight steps between the extremes, or six and the exact 0 and 255. */
+static void dxt5_alpha_block(const uint8_t v[16], uint8_t out[8])
+{
+	uint32_t best_error = ~0u;
+
+	for (int mode = 0; mode < 2; mode++) {
+		int lo = 255, hi = 0, pal[8];
+		uint32_t error = 0;
+		uint64_t bits = 0;
+
+		for (int i = 0; i < 16; i++) {
+			if (mode && (v[i] == 0 || v[i] == 255))
+				continue;
+			lo = v[i] < lo ? v[i] : lo;
+			hi = v[i] > hi ? v[i] : hi;
+		}
+		if (lo > hi)
+			lo = hi = 0;
+		pal[0] = mode ? lo : hi;	/* the order selects the mode */
+		pal[1] = mode ? hi : lo;
+		if (!mode && lo == hi)
+			continue;
+		for (int k = 1; k < 7; k++)
+			pal[k + 1] = ((7 - k) * pal[0] + k * pal[1]) / 7;
+		if (mode) {
+			for (int k = 1; k < 5; k++)
+				pal[k + 1] = ((5 - k) * pal[0] + k * pal[1]) / 5;
+			pal[6] = 0;
+			pal[7] = 255;
+		}
+		for (int i = 0; i < 16; i++) {
+			uint32_t pick = 0, bd = ~0u;
+
+			for (uint32_t k = 0; k < 8; k++) {
+				const int d = v[i] - pal[k];
+
+				if ((uint32_t)(d * d) < bd) {
+					bd = (uint32_t)(d * d);
+					pick = k;
+				}
+			}
+			error += bd;
+			bits |= (uint64_t)pick << 3 * i;
+		}
+		if (error >= best_error)
+			continue;
+		best_error = error;
+		out[0] = (uint8_t)pal[0];
+		out[1] = (uint8_t)pal[1];
+		for (int i = 0; i < 6; i++)
+			out[2 + i] = (uint8_t)(bits >> 8 * i);
+	}
+}
+
+/* DXT1, or DXT5 with an alpha block in front of every colour block. */
+static void dxt_encode(const uint32_t *px, uint32_t w, uint32_t h, bool alpha, uint8_t *out)
 {
 	for (uint32_t y = 0; y < h; y += 4) {
-		for (uint32_t x = 0; x < w; x += 4, out += 8) {
+		for (uint32_t x = 0; x < w; x += 4) {
 			vec3 b[16];
+			uint8_t v[16];
 
 			for (uint32_t i = 0; i < 16; i++) {
 				uint32_t sx = x + (i & 3), sy = y + i / 4;
+				uint32_t c = px[(sy < h ? sy : h - 1) * w + (sx < w ? sx : w - 1)];
 
-				b[i] = rgb(px[(sy < h ? sy : h - 1) * w + (sx < w ? sx : w - 1)]);
+				b[i] = rgb(c);
+				v[i] = (uint8_t)(c >> 24);
 			}
-			dxt1_block(b, out);
+			if (alpha) {
+				dxt5_alpha_block(v, out);
+				out += 8;
+			}
+			dxt_color_block(b, out);
+			out += 8;
 		}
 	}
+}
+
+/* To I8. */
+static void convert(const uint32_t *px, uint32_t w, uint32_t h, uint8_t *out)
+{
+	for (uint32_t i = 0; i < w * h; i++)
+		out[i] = (uint8_t)(px[i] >> 24);
 }
 
 static uint32_t average(const uint32_t c[4], bool normal)
@@ -246,17 +364,20 @@ static void halve(uint32_t *px, uint32_t *w, uint32_t *h, bool normal)
 static void upload_levels(struct pm_app *a, cel_texture *tex, uint32_t face, struct pm_img img,
 			  uint32_t levels, uint32_t flags)
 {
-	uint8_t *dxt = flags & PM_TEX_DXT1 ? malloc((size_t)(img.w + 3) / 4 * ((img.h + 3) / 4) * 8)
-					   : NULL;
+	const uint32_t dxt = flags & (PM_TEX_DXT1 | PM_TEX_DXT5);
+	uint8_t *packed = dxt || flags & PM_TEX_GREY ?
+			  malloc((size_t)(img.w + 3) / 4 * ((img.h + 3) / 4) * 32) : NULL;
 
 	for (uint32_t l = 0; l < levels; l++) {
 		if (dxt)
-			dxt1_encode(img.px, img.w, img.h, dxt);
-		if (cel_texture_upload(tex, face, l, dxt ? (void *)dxt : (void *)img.px, 0))
+			dxt_encode(img.px, img.w, img.h, flags & PM_TEX_DXT5, packed);
+		else if (packed)
+			convert(img.px, img.w, img.h, packed);
+		if (cel_texture_upload(tex, face, l, packed ? (void *)packed : (void *)img.px, 0))
 			pm_die(a, "texture upload");
 		halve(img.px, &img.w, &img.h, flags & PM_TEX_NORMAL);
 	}
-	free(dxt);
+	free(packed);
 }
 
 static uint32_t count_levels(uint32_t w, uint32_t h, uint32_t flags)
@@ -274,7 +395,8 @@ static uint32_t count_levels(uint32_t w, uint32_t h, uint32_t flags)
 cel_texture *pm_texture(struct pm_app *a, struct pm_img img, uint32_t flags)
 {
 	const cel_texture_desc d = {
-		.format = flags & PM_TEX_DXT1 ? CEL_FMT_DXT1 :
+		.format = flags & PM_TEX_DXT1 ? CEL_FMT_DXT1 : flags & PM_TEX_DXT5 ? CEL_FMT_DXT5 :
+			  flags & PM_TEX_GREY ? CEL_FMT_I8 :
 			  flags & PM_TEX_OPAQUE ? CEL_FMT_X8R8G8B8 : CEL_FMT_A8R8G8B8,
 		.width = img.w, .height = img.h,
 		.levels = count_levels(img.w, img.h, flags),
@@ -306,10 +428,10 @@ struct pm_img pm_normal_map(const float *height, const float *gloss, uint32_t w,
 }
 
 cel_texture *pm_cube(struct pm_app *a, uint32_t size, vec3 (*fn)(vec3 dir, const void *arg),
-		     const void *arg)
+		     const void *arg, uint32_t flags)
 {
 	const cel_texture_desc d = {
-		.kind = CEL_TEX_CUBE, .format = CEL_FMT_X8R8G8B8, .width = size, .height = size,
+		.kind = CEL_TEX_CUBE, .format = flags & PM_TEX_DXT1 ? CEL_FMT_DXT1 : CEL_FMT_X8R8G8B8, .width = size, .height = size,
 		.levels = count_levels(size, size, 0),
 	};
 	struct pm_img img = pm_img_new(size, size);
@@ -330,7 +452,7 @@ cel_texture *pm_cube(struct pm_app *a, uint32_t size, vec3 (*fn)(vec3 dir, const
 				img.px[y * size + x] = argb(fn(vnorm(dir[f]), arg), 1);
 			}
 		}
-		upload_levels(a, tex, f, img, d.levels, 0);
+		upload_levels(a, tex, f, img, d.levels, flags);
 	}
 	free(img.px);
 	return tex;
@@ -347,7 +469,7 @@ cel_texture *pm_glow(struct pm_app *a, uint32_t size, float power)
 
 		img.px[i] = argb(v3(v, v, v), v);
 	}
-	return pm_texture(a, img, 0);
+	return pm_texture(a, img, PM_TEX_GREY);
 }
 
 /* Hot core with thin streaks: a lens star. */
@@ -369,13 +491,5 @@ cel_texture *pm_star(struct pm_app *a, uint32_t size)
 		v = satf(v);
 		img.px[i] = argb(v3(v, v, v), v);
 	}
-	return pm_texture(a, img, 0);
-}
-
-cel_texture *pm_norm_cube(struct pm_app *a)
-{
-	cel_texture *t = NULL;
-	int err = cel_texture_create_normalization_cube(a->dev, 64, &t);
-
-	return pm_keep_tex(a, t, err);
+	return pm_texture(a, img, PM_TEX_GREY);
 }

@@ -5,15 +5,18 @@
  * A trefoil knot reflects a painted sunset studio through hardware
  * REFLECTION_MAP texgen. Vertex weighting blends two modelviews that turn in
  * opposite directions, so the T&L unit twists the sculpture without the CPU
- * touching a vertex. Eight lights are on all the time. The plaza is a stencil
- * mirror: everything is drawn once flipped, then the floor is blended over it
- * with a Fresnel opacity.
+ * touching a vertex. All eight lights shine on the knot, and on everything else
+ * those that matter to it. The plaza is a mirror: everything is drawn once flipped,
+ * with fewer triangles, then the floor is blended over it with a Fresnel opacity.
+ * That needs no stencil. Seen from above the plaza, whatever is mirrored in it
+ * lies behind it.
  */
 #include <string.h>
 
 #include "p3mark.h"
 
-#define FLOOR_N		56
+#define FLOOR_N		42
+#define FLOOR_TILE	7	/* cells of a chunk, which picks its own lights */
 #define NUM_BULBS	6
 #define NUM_BALLS	7
 #define NUM_RINGS	5
@@ -22,12 +25,13 @@
 enum chrome_state { C_SKY, C_WEIGHTED, C_METAL, C_BULB, C_GLOW, C_STAR, NUM_CHROME_STATES };
 
 struct chrome {
-	struct pm_gmesh knot, ball, ring, halo_ring, bulb, floor, box;
-	cel_buffer *weights, *alpha;	/* per vertex: of the knot, of the floor */
-	const struct pm_state *st[NUM_CHROME_STATES][2], *mark, *s_floor, *s_shadow;
+	struct pm_gmesh knot[2], ball[2], ring[2], halo_ring[2], bulb;	/* [1]: coarser */
+	struct pm_gmesh floor, box;
+	cel_buffer *weights[2], *alpha;	/* per vertex: of the knot, of the floor */
+	const struct pm_state *st[NUM_CHROME_STATES][2], *s_floor, *s_shadow;
 	float *floor_xz;
 	uint32_t alpha_off;
-	vec3 bulb_at[NUM_BULBS];
+	struct pm_lamp bulb_at[NUM_BULBS];	/* of this frame */
 	struct pm_batch glow, star;	/* of this frame, for both passes */
 };
 
@@ -138,9 +142,9 @@ static cel_texture *plaza_texture(struct pm_app *a)
 
 /* ================================================================ geometry */
 
-static void build_knot(struct pm_app *a, struct chrome *c)
+static void build_knot(struct pm_app *a, struct chrome *c, int coarse)
 {
-	const int n = a->lowres ? 120 : 260, sides = a->lowres ? 14 : 24;
+	const int n = a->lowres || coarse ? 126 : 260, sides = a->lowres || coarse ? 14 : 24;
 	vec3 path[260];
 	struct pm_mesh m;
 	float *w;
@@ -154,11 +158,11 @@ static void build_knot(struct pm_app *a, struct chrome *c)
 	pm_mesh_init(&m, 0, 1);
 	/* the cross-section has three soft ridges that wind five times around */
 	pm_tube(&m, path, n, 0.43f, sides, 3, 0.115f, 5);
-	c->weights = pm_buffer(a, m.nv * sizeof(*w), CEL_BUF_VRAM_LOW);
-	w = cel_buffer_map(c->weights);
+	c->weights[coarse] = pm_buffer(a, m.nv * sizeof(*w), CEL_BUF_VRAM_LOW);
+	w = cel_buffer_map(c->weights[coarse]);
 	for (uint32_t i = 0; i < m.nv; i++)
 		w[i] = smooth(-2.0f, 2.0f, m.v[i].p[1]);
-	c->knot = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
+	c->knot[coarse] = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 }
 
 /* Horseshoe that ends exactly on the plaza: nothing may reach below a mirror. */
@@ -184,63 +188,66 @@ static void ring_arch(struct pm_mesh *m, float tube, int seg, int sides)
 	pm_grid(m, base, row, (uint32_t)seg, 1, (uint32_t)sides);
 }
 
-static const struct pm_state *in_mirror(struct pm_app *a, cel_state_desc d)
-{
-	d.stencil = (cel_stencil){
-		.enable = true, .func = NV_CMP_EQUAL, .ref = 1, .read_mask = 0xff,
-		.fail = NV_STENCIL_KEEP, .zfail = NV_STENCIL_KEEP, .zpass = NV_STENCIL_KEEP,
-	};
-	if (d.cull)
-		d.cull = d.cull == CEL_CULL_BACK ? CEL_CULL_FRONT : CEL_CULL_BACK;
-	return pm_state(a, &d);
-}
-
 static void bake_pair(struct pm_app *a, struct chrome *c, enum chrome_state id, cel_state_desc d)
 {
 	c->st[id][0] = pm_state(a, &d);
-	c->st[id][1] = in_mirror(a, d);
+	if (d.cull)
+		d.cull = d.cull == CEL_CULL_BACK ? CEL_CULL_FRONT : CEL_CULL_BACK;
+	c->st[id][1] = pm_state(a, &d);
+}
+
+/* The floor grid from -1..1 to metres: fine under the sculpture, coarse towards the horizon. */
+static float widen(float s)
+{
+	return s * 9 + s * s * s * 130;
 }
 
 static void *chrome_init(struct pm_app *a)
 {
 	struct chrome *c = pm_alloc(a, sizeof(*c));
-	cel_texture *env = pm_cube(a, a->lowres ? 128 : 256, studio, NULL);
+	cel_texture *env = pm_cube(a, a->lowres ? 128 : 256, studio, NULL, 0);
 	cel_state_desc d;
 	struct pm_mesh m;
 
-	build_knot(a, c);
+	for (int k = 0; k < 2; k++) {
+		build_knot(a, c, k);
+		pm_mesh_init(&m, 0, 1);
+		pm_sphere(&m, 1, k ? 21 : 35, k ? 12 : 20);
+		c->ball[k] = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
+		pm_mesh_init(&m, 0, 1);
+		ring_arch(&m, 0.045f, k ? 32 : 56, k ? 7 : 12);
+		c->ring[k] = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
+		pm_mesh_init(&m, 0, 1);
+		pm_torus(&m, 1, 0.016f, k ? 48 : 84, k ? 5 : 7);
+		c->halo_ring[k] = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
+	}
 	pm_mesh_init(&m, 0, 1);
-	pm_sphere(&m, 1, 36, 24);
-	c->ball = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
-	pm_mesh_init(&m, 0, 1);
-	pm_sphere(&m, 0.09f, 12, 8);
+	pm_sphere(&m, 0.09f, 12, 7);
 	c->bulb = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
-	pm_mesh_init(&m, 0, 1);
-	ring_arch(&m, 0.045f, 72, 14);
-	c->ring = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
-	pm_mesh_init(&m, 0, 1);
-	pm_torus(&m, 1, 0.016f, 96, 8);
-	c->halo_ring = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 	pm_mesh_init(&m, 0, 1);
 	pm_box(&m, v3(0, 0, 0), v3(10, 10, 10));
 	c->box = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 
-	/* floor grid: fine under the sculpture, coarse towards the horizon */
 	pm_mesh_init(&m, 0, 1);
+	m.tile = FLOOR_TILE;
 	pm_patch_uv(&m, v3(-1, 0, 1), v3(2, 0, 0), v3(0, 0, -2), FLOOR_N, FLOOR_N, 0, 0, 1, 1);
 	c->floor_xz = pm_alloc(a, (m.nv + 3) * 2 * sizeof(float));	/* the upload rounds up */
 	for (uint32_t i = 0; i < m.nv; i++) {
 		struct pm_build_vtx *v = &m.v[i];
 
-		for (int k = 0; k < 3; k += 2) {
-			float s = v->p[k];
-
-			v->p[k] = s * 9 + s * s * s * 130;
-		}
+		v->p[0] = widen(v->p[0]);
+		v->p[2] = widen(v->p[2]);
 		v->t[0] = v->p[0] / (TILE * 2);
 		v->t[1] = v->p[2] / (TILE * 2);
 		c->floor_xz[i * 2] = v->p[0];
 		c->floor_xz[i * 2 + 1] = v->p[2];
+	}
+	for (uint32_t k = 0; k < m.nc; k++) {
+		struct pm_chunk *t = &m.chunk[k];
+		const vec3 lo = vsub(t->mid, t->half), hi = vadd(t->mid, t->half);
+
+		t->mid = v3((widen(lo.x) + widen(hi.x)) / 2, 0, (widen(lo.z) + widen(hi.z)) / 2);
+		t->half = v3((widen(hi.x) - widen(lo.x)) / 2, 0.01f, (widen(hi.z) - widen(lo.z)) / 2);
 	}
 	c->alpha = pm_buffer(a, PM_FLOOR_ALPHA_SIZE(m.nv), CEL_BUF_VRAM_LOW);
 	c->floor = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
@@ -262,12 +269,6 @@ static void *chrome_init(struct pm_app *a)
 	d.tex[0] = a->star;
 	bake_pair(a, c, C_STAR, d);
 
-	c->mark = pm_state(a, &(cel_state_desc){
-		.color_write_disable = CEL_NO_COLOR,
-		.stencil = { .enable = true, .func = NV_CMP_ALWAYS, .ref = 1, .read_mask = 0xff,
-			     .write_mask = 0xff, .fail = NV_STENCIL_KEEP, .zfail = NV_STENCIL_KEEP,
-			     .zpass = NV_STENCIL_REPLACE },
-	});
 	c->s_floor = pm_state(a, &(cel_state_desc){
 		.combiner = &pm_rc_lit2x_fog, .tex = { plaza_texture(a) }, .depth = CEL_DEPTH_LEQUAL,
 		.cull = CEL_CULL_BACK, .blend = CEL_BLEND_ALPHA, .lighting = true,
@@ -332,9 +333,7 @@ static void draw_things(struct pm_app *a, struct chrome *c, const cel_mat4 *view
 
 	l[0] = pm_dir_light(view, v3(0.55f, -0.75f, -0.8f), v3(0.62f, 0.60f, 0.60f));	/* key */
 	l[1] = pm_dir_light(view, v3(-0.42f, -0.12f, 1), v3(0.95f, 0.48f, 0.24f));	/* sun rim */
-	for (int i = 0; i < NUM_BULBS; i++)
-		l[2 + i] = pm_point_light(view, c->bulb_at[i], vmul(bulb_color[i], 1.25f), 3.0f);
-	pm_lights(a, 8, l);
+	pm_lights_near(a, view, l, 2, c->bulb_at, NUM_BULBS, mirror ? 2 : NUM_BULBS, centre, v3(2, 2, 2));
 	cel_scene_ambient(a->cb, 0.10f, 0.09f, 0.14f);
 	cel_matrix(a->cb, CEL_MAT_TEX0, &to_world);
 
@@ -353,9 +352,9 @@ static void draw_things(struct pm_app *a, struct chrome *c, const cel_mat4 *view
 	cel_weighting(a->cb, true);
 	pm_bind(a, c->st[C_WEIGHTED][mirror]);
 	metal(a, v3(1, 1, 1), 42);
-	pm_bind_mesh(a, &c->knot, PM_NORMAL);
-	pm_attr(a, CEL_ATTR_WEIGHT, c->weights, 0, 4, CEL_F32x1);
-	pm_draw_bound(a, &c->knot);
+	pm_bind_mesh(a, &c->knot[mirror], PM_NORMAL);
+	pm_attr(a, CEL_ATTR_WEIGHT, c->weights[mirror], 0, 4, CEL_F32x1);
+	pm_draw_bound(a, &c->knot[mirror]);
 	cel_weighting(a->cb, false);
 
 	pm_bind(a, c->st[C_METAL][mirror]);
@@ -364,22 +363,30 @@ static void draw_things(struct pm_app *a, struct chrome *c, const cel_mat4 *view
 		float s = 0.30f + 0.10f * (float)(i % 3);
 		float y = 1.0f + 0.55f * (float)((i * 3) % 5) + 0.18f * sinf(t + (float)i * 1.3f);
 
-		mv = pm_mul(*view, pm_mul(pm_trans(cosf(ang) * r, y, sinf(ang) * r), pm_scale(s, s, s)));
+		const vec3 at = v3(cosf(ang) * r, y, sinf(ang) * r);
+		const bool far = mirror || vlen(vsub(at, a->eye)) > 8.5f;
+
+		pm_lights_near(a, view, l, 2, c->bulb_at, NUM_BULBS, mirror ? 1 : 3, at, v3(s, s, s));
+		mv = pm_mul(*view, pm_mul(pm_trans(at.x, at.y, at.z), pm_scale(s, s, s)));
 		cel_matrix(a->cb, CEL_MAT_MV0, &mv);
 		metal(a, ball_tint[i], 50);
-		pm_draw(a, &c->ball, PM_NORMAL);
+		pm_draw(a, &c->ball[far], PM_NORMAL);
 	}
 	metal(a, v3(1, 0.72f, 0.32f), 30);
 	for (int i = 0; i < NUM_RINGS; i++) {	/* a tunnel of ring arches towards the sun */
 		float k = (float)i, r = 3.9f + 0.35f * k;
 
-		mv = pm_mul(*view, pm_mul(pm_trans(0.5f * k, r * RING_DROP, -2.2f - 3.1f * k),
+		const vec3 at = v3(0.5f * k, r * RING_DROP, -2.2f - 3.1f * k);
+
+		pm_lights_near(a, view, l, 2, c->bulb_at, NUM_BULBS, mirror ? 1 : 3, at, v3(r, r, 0.8f));
+		mv = pm_mul(*view, pm_mul(pm_trans(at.x, at.y, at.z),
 					  pm_mul(pm_rot(-0.16f + 0.05f * sinf(t * 0.5f + k), 0, 1, 0),
 						 pm_scale(r, r, r))));
 		cel_matrix(a->cb, CEL_MAT_MV0, &mv);
-		pm_draw(a, &c->ring, PM_NORMAL);
+		pm_draw(a, &c->ring[mirror], PM_NORMAL);
 	}
 	metal(a, v3(0.75f, 0.88f, 1), 30);
+	pm_lights_near(a, view, l, 2, c->bulb_at, NUM_BULBS, mirror ? 1 : 3, centre, v3(2.5f, 2.5f, 2.5f));
 	for (int i = 0; i < 2; i++) {	/* gyroscope around the knot */
 		float s = 2.75f + 0.22f * (float)i;
 
@@ -388,11 +395,11 @@ static void draw_things(struct pm_app *a, struct chrome *c, const cel_mat4 *view
 						 pm_mul(pm_rot(i ? 1.25f : 1.85f, 1, 0, 0.35f),
 							pm_scale(s, s, s)))));
 		cel_matrix(a->cb, CEL_MAT_MV0, &mv);
-		pm_draw(a, &c->halo_ring, PM_NORMAL);
+		pm_draw(a, &c->halo_ring[mirror], PM_NORMAL);
 	}
 	pm_bind(a, c->st[C_BULB][mirror]);
 	for (int i = 0; i < NUM_BULBS; i++) {
-		vec3 p = c->bulb_at[i];
+		vec3 p = c->bulb_at[i].pos;
 
 		mv = pm_mul(*view, pm_trans(p.x, p.y, p.z));
 		cel_matrix(a->cb, CEL_MAT_MV0, &mv);
@@ -406,7 +413,7 @@ static void build_halos(struct pm_app *a, struct chrome *c)
 	struct pm_sprite glow[NUM_BULBS * 2], star[NUM_BULBS];
 
 	for (int i = 0; i < NUM_BULBS; i++) {
-		vec3 p = c->bulb_at[i];
+		vec3 p = c->bulb_at[i].pos;
 
 		glow[i * 2] = (struct pm_sprite){ .pos = p, .size = 1.15f,
 						  .color = glow_argb(vmul(bulb_color[i], 0.55f)) };
@@ -430,20 +437,28 @@ static void draw_halos(struct pm_app *a, struct chrome *c, const cel_mat4 *view,
 
 static void draw_floor(struct pm_app *a, struct chrome *c)
 {
+	const cel_mat4 vp = pm_mul(a->proj, a->view);
+	struct pm_lamp pool[NUM_BULBS];
 	cel_light l[8];
 
 	l[0] = pm_dir_light(&a->view, v3(0.55f, -0.75f, -0.8f), v3(0.24f, 0.23f, 0.25f));
 	l[1] = pm_dir_light(&a->view, v3(-0.42f, -0.3f, 1), v3(0.62f, 0.32f, 0.17f));
-	for (int i = 0; i < NUM_BULBS; i++)
-		l[2 + i] = pm_point_light(&a->view, c->bulb_at[i], vmul(bulb_color[i], 1.3f), 3.4f);
-	pm_lights(a, 8, l);
 	cel_scene_ambient(a->cb, 0.14f, 0.10f, 0.13f);
 	cel_set_material(a->cb, &(cel_material){ .diffuse = { 1, 1, 1, 1 }, .shininess = 1 });
 	cel_matrix(a->cb, CEL_MAT_MV0, &a->view);
 	pm_bind(a, c->s_floor);
 	pm_bind_mesh(a, &c->floor, PM_LIT);
 	pm_attr(a, CEL_ATTR_COLOR, c->alpha, c->alpha_off, 4, CEL_ARGB8);
-	pm_draw_bound(a, &c->floor);
+	for (int i = 0; i < NUM_BULBS; i++)
+		pool[i] = (struct pm_lamp){ c->bulb_at[i].pos, vmul(bulb_color[i], 1.3f), 3.4f };
+	for (uint32_t k = 0; k < c->floor.nc; k++) {
+		const struct pm_chunk *t = &c->floor.chunk[k];
+
+		if (!pm_box_visible(&vp, t->mid, t->half))
+			continue;
+		pm_lights_near(a, &a->view, l, 2, pool, NUM_BULBS, 4, t->mid, t->half);
+		pm_draw_chunk(a, &c->floor, k);
+	}
 }
 
 /* A dark pool where the sculpture blocks the sky. */
@@ -469,7 +484,8 @@ static void chrome_frame(struct pm_app *a, void *priv)
 	struct chrome *c = priv;
 	const float t = a->t, orbit = 0.10f + 0.16f * sinf(t * 0.23f);
 	const cel_mat4 flip = pm_scale(1, -1, 1);
-	cel_mat4 mirror;
+	cel_mat4 mirror, vp;
+	int floor[4];
 
 	pm_camera(a, v3(sinf(orbit) * 8.4f, 2.05f, cosf(orbit) * 8.4f), v3(0.12f, 2.42f, 0), 0, 54, 0.2f, 200);
 	mirror = pm_mul(a->view, flip);
@@ -477,23 +493,25 @@ static void chrome_frame(struct pm_app *a, void *priv)
 	a->active_lights = 8;
 
 	for (int i = 0; i < NUM_BULBS; i++)
-		c->bulb_at[i] = bulb_pos(i, t);
-	build_halos(a, c);
+		c->bulb_at[i] = (struct pm_lamp){ bulb_pos(i, t), vmul(bulb_color[i], 1.25f), 3.0f };
+	vp = pm_mul(a->proj, a->view);
+	pm_box_rect(a, &vp, v3(0, 0, 0), v3(widen(1), 0, widen(1)), floor);
 
+	/* sky above, its mirror image below, together they cover every pixel */
 	pm_pass(a, "studio", PM_CW, 1);
-	pm_clear(a, CEL_CLEAR_DEPTH | CEL_CLEAR_STENCIL, 0);	/* the sky covers every pixel */
+	pm_clear(a, CEL_CLEAR_DEPTH | CEL_CLEAR_STENCIL, 0);
+	pm_scissor(a, 0, 0, (int)a->w, floor[1] + 2);
+	draw_sky(a, c, &a->view, 0);
 	/* early, so that the copy is long done when the floor needs it */
 	c->alpha_off = pm_copy_floor_alpha(a, c->alpha, c->floor_xz, c->floor.nv, a->eye, 0.80f, 0.62f);
-	draw_sky(a, c, &a->view, 0);
-	pm_pass(a, "floor mask", PM_ZW, 0);
-	cel_matrix(a->cb, CEL_MAT_MV0, &a->view);
-	pm_bind(a, c->mark);
-	pm_draw(a, &c->floor, PM_POS);
+	build_halos(a, c);
 
 	pm_pass(a, "mirrored scene", PM_CW | PM_ZR | PM_ZW, 5);
+	pm_scissor(a, floor[0], floor[1], floor[2], floor[3]);
 	draw_sky(a, c, &mirror, 1);
 	draw_things(a, c, &mirror, 1);
 	pm_pass(a, "mirrored halos", PM_CW | PM_CR | PM_ZR, 4);
+	pm_scissor(a, floor[0], floor[1], floor[2], floor[3]);
 	draw_halos(a, c, &mirror, 1);
 
 	pm_pass(a, "polished floor", PM_CW | PM_CR | PM_ZR | PM_ZW, 0.7f);
@@ -501,7 +519,7 @@ static void chrome_frame(struct pm_app *a, void *priv)
 	pm_pass(a, "contact shadow", PM_CW | PM_CR | PM_ZR, 4);
 	draw_contact_shadow(a, c);
 
-	pm_pass(a, "chrome, 8 T&L lights", PM_CW | PM_ZR | PM_ZW, 5);
+	pm_pass(a, "chrome", PM_CW | PM_ZR | PM_ZW, 5);
 	draw_things(a, c, &a->view, 0);
 	pm_pass(a, "halos", PM_CW | PM_CR | PM_ZR, 4);
 	draw_halos(a, c, &a->view, 0);

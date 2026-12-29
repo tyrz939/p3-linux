@@ -140,7 +140,14 @@ void pm_die(struct pm_app *a, const char *fmt, ...)
 
 const struct pm_state *pm_state(struct pm_app *a, const cel_state_desc *d)
 {
-	cel_state *s = cel_state_bake(a->dev, d);
+	cel_state_desc desc = *d;
+	cel_state *s;
+
+	if (a->bpp == 16) {
+		desc.stencil = (cel_stencil){ 0 };
+		desc.dither = true;
+	}
+	s = cel_state_bake(a->dev, &desc);
 
 	if (!s)
 		pm_die(a, "cel_state_bake");
@@ -237,15 +244,21 @@ static void close_pass(struct pm_app *a, bool last)
 		a->half_fence[a->frame & 1] = cel_submit(a->cb);
 	if (last ? !a->half_fence[a->frame & 1] : cel_flush(a->cb) != 0)
 		pm_die(a, "submit of pass \"%s\"", p->name);
-	a->gpu_ms += pm_now_ms() - start;
+	if (a->profile && !last && cel_wait_idle(a->dev))
+		pm_die(a, "waiting for pass \"%s\"", p->name);
+	p->gpu_ms = pm_now_ms() - start;
+	a->gpu_ms += p->gpu_ms;
 
 	/* The reference executes at once, so the difference belongs to this pass. */
 	cel_get_stats(a->dev, &st);
 	p->pixels = (double)(st.pixels - a->last_pixels);
+	p->fragments = (double)(st.fragments - a->last_fragments);
 	a->last_pixels = st.pixels;
-	p->pixel_bytes = p->pixels *
-			 (4.0 * (!!(p->flags & PM_CW) + !!(p->flags & PM_CR) + !!(p->flags & PM_ZR) +
-				 !!(p->flags & PM_ZW)) + (double)p->tex_bytes);
+	a->last_fragments = st.fragments;
+	/* Texture and depth are read before the tests can reject anything. */
+	p->pixel_bytes = p->pixels * a->bpp / 8 * (!!(p->flags & PM_CW) + !!(p->flags & PM_CR) +
+						   !!(p->flags & PM_ZW)) +
+			 p->fragments * (a->bpp / 8 * !!(p->flags & PM_ZR) + (double)p->tex_bytes);
 }
 
 void pm_flush(struct pm_app *a)
@@ -281,7 +294,7 @@ void pm_pass(struct pm_app *a, const char *name, uint32_t flags, float tex_bytes
 		a->scissored = false;
 		a->bound = NULL;
 		a->lit = false;
-		a->num_lights = 0;
+		a->num_lights = a->num_points = 0;
 		a->attr_agp = false;
 		memset(a->attr_bytes, 0, sizeof(a->attr_bytes));
 	}
@@ -296,6 +309,12 @@ void pm_pass(struct pm_app *a, const char *name, uint32_t flags, float tex_bytes
 		cel_set_fog(a->cb, &a->fog);
 	}
 	cel_weighting(a->cb, a->weighting);
+}
+
+void pm_set_target(struct pm_app *a, cel_target *rt)
+{
+	cel_set_target(a->cb, rt);
+	a->scissored = false;
 }
 
 void pm_scissor(struct pm_app *a, int x, int y, int w, int h)
@@ -318,20 +337,22 @@ void pm_scissor_off(struct pm_app *a)
 void pm_clear(struct pm_app *a, uint32_t what, uint32_t color)
 {
 	const double px = a->scissored ? (double)a->sw * a->sh : (double)a->w * a->h;
-	const uint32_t both = CEL_CLEAR_DEPTH | CEL_CLEAR_STENCIL;
+	const uint32_t both = CEL_CLEAR_DEPTH | CEL_CLEAR_STENCIL, bytes = a->bpp / 8;
 
+	if (a->bpp == 16)
+		what &= ~(uint32_t)CEL_CLEAR_STENCIL;
 	cel_clear(a->cb, what, color, 1, 0);
 	if (what & CEL_CLEAR_COLOR)
-		this_pass(a)->blit_bytes += px * 4;
+		this_pass(a)->blit_bytes += px * bytes;
 	if (what & both)	/* a partial one reads first */
-		this_pass(a)->blit_bytes += px * ((what & both) == both ? 4 : 8);
+		this_pass(a)->blit_bytes += px * bytes * (a->bpp == 16 || (what & both) == both ? 1 : 2);
 }
 
 void pm_blit(struct pm_app *a, cel_target *dst, int dx, int dy, cel_target *src, int sx, int sy,
 	     int w, int h)
 {
 	cel_blit(a->cb, dst, dx, dy, src, sx, sy, w, h);
-	this_pass(a)->blit_bytes += (double)w * h * 8;
+	this_pass(a)->blit_bytes += (double)w * h * a->bpp / 4;
 }
 
 void pm_copy(struct pm_app *a, cel_buffer *dst, uint32_t dst_offset, uint32_t src_offset,
@@ -352,6 +373,9 @@ void pm_lights(struct pm_app *a, uint32_t n, const cel_light *l)
 {
 	cel_lights(a->cb, (1u << n) - 1, l);
 	a->num_lights = n;
+	a->num_points = 0;
+	for (uint32_t i = 0; i < n; i++)
+		a->num_points += l[i].type != CEL_LIGHT_DIRECTIONAL;
 }
 
 void pm_attrs_off(struct pm_app *a)
@@ -384,17 +408,28 @@ void pm_color(struct pm_app *a, vec3 c)
 	cel_vertex_constant(a->cb, CEL_ATTR_COLOR, c.x, c.y, c.z, fmaxf(c.x, fmaxf(c.y, c.z)));
 }
 
-/* Vertices are weighted with the lights they see; see pm_pass_ms(). */
+/* What a vertex costs the T&L unit, in ns, as measured: table f2 of the benchmarks. */
+static double vertex_ns(uint32_t directional, uint32_t points, bool weighted)
+{
+	static const double dir[9] = { 0, 9, 28, 57, 86, 116, 146, 175, 205 };
+	static const double point[9] = { 0, 66, 81, 108, 135, 174, 213, 252, 291 };
+
+	return 36 + dir[directional] + point[points] + (weighted ? 100 : 0);
+}
+#define SETUP_NS	45		/* per triangle of a strip, with or without area */
+
 void pm_count_draw(struct pm_app *a, uint32_t tris, uint32_t verts, uint32_t indices)
 {
 	struct pm_pass_stat *p = this_pass(a);
-	const uint32_t lights = a->lit ? a->num_lights : 0;
+	const uint32_t lights = a->lit ? a->num_lights : 0, points = a->lit ? a->num_points : 0;
+	const uint32_t setups = indices == tris * 3 || indices < tris ? tris : indices;
 	uint32_t bytes = 0;
 
 	for (int i = 0; i < CEL_NUM_ATTRS; i++)
 		bytes += a->attr_bytes[i];
 	*(a->attr_agp ? &p->agp_vtx : &p->vram_vtx) += (double)bytes * verts;
-	p->tnl += verts * (1 + 0.5 * lights);
+	p->tnl_ms += fmax(verts * vertex_ns(lights - points, points, a->attr_bytes[CEL_ATTR_WEIGHT]),
+			  setups * (double)SETUP_NS) * 1e-6;
 	p->lights = lights > p->lights ? lights : p->lights;
 	p->tris += tris;
 	p->verts += verts;
@@ -615,27 +650,72 @@ cel_light pm_dir_light(const cel_mat4 *view, vec3 shines, vec3 c)
 	};
 }
 
+void pm_lights_near(struct pm_app *a, const cel_mat4 *view, cel_light *l, uint32_t fixed,
+		    const struct pm_lamp *lamp, uint32_t n, uint32_t max, vec3 mid, vec3 half)
+{
+	float k[8], cut = 0.06f;
+	uint32_t order[8], on = fixed;
+
+	/* Brightness at the nearest point of the box, brightest first. */
+	for (uint32_t i = 0; i < n; i++) {
+		const vec3 p = vsub(lamp[i].pos, mid), c = lamp[i].color;
+		const vec3 d = v3(fmaxf(fabsf(p.x) - half.x, 0), fmaxf(fabsf(p.y) - half.y, 0),
+				  fmaxf(fabsf(p.z) - half.z, 0));
+		uint32_t at = i;
+
+		k[i] = fmaxf(c.x, fmaxf(c.y, c.z)) / (1 + 9 * vdot(d, d) / (lamp[i].reach * lamp[i].reach));
+		for (; at && k[order[at - 1]] < k[i]; at--)
+			order[at] = order[at - 1];
+		order[at] = i;
+	}
+	if (n > max)
+		cut = fmaxf(cut, k[order[max]]);
+	for (uint32_t i = 0; i < n && i < max && k[order[i]] > cut; i++) {
+		const struct pm_lamp *p = &lamp[order[i]];
+
+		l[on++] = pm_point_light(view, p->pos, vmul(p->color, smooth(cut, cut * 1.8f, k[order[i]])), p->reach);
+	}
+	pm_lights(a, on, l);
+}
+
+vec3 pm_shade_point(vec3 p, vec3 n, vec3 pos, vec3 c, float reach)
+{
+	const vec3 d = vsub(pos, p);
+	const float d2 = vdot(d, d), cosine = vdot(n, d) / sqrtf(fmaxf(d2, 1e-6f));
+
+	if (cosine <= 0 || d2 > 9 * reach * reach)
+		return v3(0, 0, 0);
+	return vmul(c, cosine / (1 + 9 * d2 / (reach * reach)));
+}
+
+vec3 pm_shade_dir(vec3 n, vec3 shines, vec3 c)
+{
+	return vmul(c, fmaxf(-vdot(n, vnorm(shines)), 0));
+}
+
 /* ============================================================ cost model */
 
 const char *const pm_limit_name[PM_NUM_LIMITS] = { "memory", "fill", "T&L", "AGP" };
 
 /*
- * An estimate, not a measurement. Four units work on a pass side by side and
- * the slowest one sets its time:
+ * An estimate, but from what a GeForce2 MX400 (NV11, 128-bit SDR) was measured to do:
  *
- *   memory  64-bit DDR, 2.66 GB/s at 65 % efficiency, minus scanout: passing
- *           pixels times the bytes their pass moves, clears, blits, vertices
- *   fill    two pixels per clock at 175 MHz
- *   T&L     20 M vertices/s without lights, 1 / (1 + n / 2) of that with n;
- *           vertices are misses of a simulated 16-entry cache
- *   AGP     1.07 GB/s (4x) at 60 %: pushbuffer, streamed vertices
+ *   memory  1.6 GB/s: depth and textures of every fragment, the colours of those that
+ *           pass, clears, blits, vertices
+ *   fill    364 Mfragments/s, 187 of the blended ones at 32 bpp, 350 at 16
+ *   T&L     36 ns per vertex and what table f2 of docs/hw-benchmarks-nv11.md says for
+ *           its lights, or 45 ns of setup per triangle, and a quarter more for the
+ *           state changes in between. Vertices are misses of a simulated 16-entry cache
+ *   AGP     683 MB/s: pushbuffer, streamed vertices
  *
- * Fragments rejected by the depth or alpha test and CPU time are not included.
+ * A pass has big triangles and small ones, so what the pixels take (the slower of
+ * memory and fill) and what the vertices take add up. The 1.6 GB/s and the quarter are
+ * a fit to the 28 passes of the four scenes under --profile at 640x480x32, which the
+ * model meets to 14 % (rms). CPU time is not included.
  */
-#define BUS		2.656e9
-#define EFFICIENCY	0.65
-#define AGP_RATE	(1.066e9 * 0.6)
-#define REFRESH		75
+#define BUS		1.6e9
+#define FILL		364e6
+#define AGP_RATE	683e6
 
 static double pass_bus_bytes(const struct pm_pass_stat *p)
 {
@@ -644,12 +724,12 @@ static double pass_bus_bytes(const struct pm_pass_stat *p)
 
 double pm_pass_ms(const struct pm_app *a, const struct pm_pass_stat *p, enum pm_limit *limit)
 {
-	const double scanout = (double)a->w * a->h * 4 * REFRESH;
+	const double blended = p->flags & PM_CR ? p->pixels : 0;
 	const double t[PM_NUM_LIMITS] = {
-		[PM_MEMORY] = pass_bus_bytes(p) / (BUS * EFFICIENCY - scanout),
-		[PM_FILL] = p->pixels / 350e6,
-		[PM_TNL] = p->tnl / 20e6,
-		[PM_AGP] = (p->push_bytes + p->agp_vtx) / AGP_RATE,
+		[PM_MEMORY] = pass_bus_bytes(p) / BUS * 1e3,
+		[PM_FILL] = ((p->fragments - blended) / FILL + blended / (a->bpp == 16 ? 350e6 : 187e6)) * 1e3,
+		[PM_TNL] = p->tnl_ms * 1.25,
+		[PM_AGP] = (p->push_bytes + p->agp_vtx) / AGP_RATE * 1e3,
 	};
 	int worst = 0;
 
@@ -657,7 +737,12 @@ double pm_pass_ms(const struct pm_app *a, const struct pm_pass_stat *p, enum pm_
 		if (t[i] > t[worst])
 			worst = i;
 	*limit = (enum pm_limit)worst;
-	return t[worst] * 1e3;
+	return fmax(fmax(t[PM_MEMORY], t[PM_FILL]) + t[PM_TNL], t[PM_AGP]);
+}
+
+void pm_mode_name(const struct pm_app *a, char *out, size_t size)
+{
+	snprintf(out, size, "%ux%ux%u %s", a->w, a->h, a->bpp, a->bpp == 16 ? "Z16" : "Z24S8");
 }
 
 struct pm_estimate pm_estimate(const struct pm_app *a)
@@ -684,6 +769,6 @@ struct pm_estimate pm_estimate(const struct pm_app *a)
 		if (by_limit[i] > by_limit[e.limit])
 			e.limit = (enum pm_limit)i;
 	e.fps = ms > 0 ? 1e3 / ms : 0;
-	e.bus_share = (e.bytes * 60 + (double)a->w * a->h * 4 * REFRESH) / BUS;
+	e.bus_share = e.bytes * 60 / BUS;
 	return e;
 }

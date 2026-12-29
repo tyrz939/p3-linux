@@ -3,6 +3,7 @@
 #define _FILE_OFFSET_BITS 64
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -25,12 +26,25 @@ static void *sys_mmap(int fd, size_t size, uint64_t offset)
 	return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)offset);
 }
 
+static int sys_read(int fd, void *buf, size_t size, int timeout_ms)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	int ret = poll(&p, 1, timeout_ms);
+
+	if (ret > 0)
+		return (int)read(fd, buf, size);
+	if (!ret)
+		errno = ETIME;
+	return -1;
+}
+
 struct cel_drm_sys cel_drm = {
 	.open = sys_open,
 	.close = close,
 	.ioctl = sys_ioctl,
 	.mmap = sys_mmap,
 	.munmap = munmap,
+	.read = sys_read,
 };
 
 int cel_drm_ioctl(int fd, unsigned long request, void *arg)

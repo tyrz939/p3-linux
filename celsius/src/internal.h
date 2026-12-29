@@ -132,7 +132,15 @@ struct cel_target {
 	cel_device *dev;
 	cel_target_desc desc;
 	cel_buffer *color, *zeta;
+	bool borrowed_zeta;	/* belongs to another target */
 	uint32_t color_pitch, zeta_pitch;
+};
+
+/* What the texture matrix registers hold for a unit. */
+enum cel_tx_form {
+	CEL_TX_USER,		/* CEL_MAT_TEXn */
+	CEL_TX_USER_CUBE,	/* the same with its r row in place of q */
+	CEL_TX_CUBE,		/* s, t, r, r */
 };
 
 /* What a command buffer has to remember about the state it bound. */
@@ -141,6 +149,8 @@ struct cel_state_info {
 	bool lighting;
 	bool needs_normal_matrix;	/* lighting, or texgen from the eye normal */
 	bool uses_depth, uses_stencil;
+	bool tx_matrix[2];
+	enum cel_tx_form tx_form[2];	/* if tx_matrix */
 	cel_buffer *tex[2];		/* what TX_OFFSET points at; NULL = unit off */
 };
 
@@ -195,6 +205,12 @@ int cel_set_error(cel_device *dev, int err, const char *fmt, ...) CEL_PRINTF(3, 
 
 int cel_buffer_create_hinted(cel_device *dev, size_t size, cel_domain domain,
 			     const struct cel_buffer_hint *hint, cel_buffer **out);
+/*
+ * cel_target_create() around the depth buffer of a target with the same
+ * description, which has to outlive the new one. NULL: allocate one.
+ */
+int cel_target_create_sharing(cel_device *dev, const cel_target_desc *desc, cel_buffer *zeta,
+			      cel_target **out);
 /*
  * Submit without validation or a command buffer. With fence == NULL the work
  * stays unfenced until the next submit or cel_wait_idle().
@@ -253,6 +269,8 @@ struct cel_drm_sys {
 	int (*ioctl)(int fd, unsigned long request, void *arg);
 	void *(*mmap)(int fd, size_t size, uint64_t offset);
 	int (*munmap)(void *p, size_t size);
+	/* read(), but gives up with ETIME if there is nothing for that long. */
+	int (*read)(int fd, void *buf, size_t size, int timeout_ms);
 };
 extern struct cel_drm_sys cel_drm;
 

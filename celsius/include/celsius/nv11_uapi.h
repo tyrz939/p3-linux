@@ -83,6 +83,7 @@ struct drm_nv11_gem_new {
  */
 #define NV11_HANDLE_DMA_VRAM		0xbeef0201u	/* all VRAM below PRAMIN, RW */
 #define NV11_HANDLE_DMA_AGP		0xbeef0202u	/* AGP / PCI GART, RW */
+#define NV11_HANDLE_DMA_NOTIFY		0xbeef0203u	/* scratch notifier in PRAMIN */
 #define NV11_HANDLE_NULL		0xbeef0030u	/* class 0x0030 null object */
 #define NV11_HANDLE_M2MF		0xbeef0039u	/* class 0x0039 */
 #define NV11_HANDLE_ROP			0xbeef0043u	/* class 0x0043 */

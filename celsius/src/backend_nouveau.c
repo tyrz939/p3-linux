@@ -26,11 +26,24 @@ struct grobj_alloc {
 	uint32_t handle;
 	int class;
 };
+struct notifierobj_alloc {
+	uint32_t channel;
+	uint32_t handle;
+	uint32_t size;
+	uint32_t offset;	/* out */
+};
 #ifndef DRM_NOUVEAU_GROBJ_ALLOC
 #define DRM_NOUVEAU_GROBJ_ALLOC 0x04
 #endif
 #define IOCTL_GROBJ_ALLOC DRM_IOW(DRM_COMMAND_BASE + DRM_NOUVEAU_GROBJ_ALLOC, struct grobj_alloc)
 
+#ifndef DRM_NOUVEAU_NOTIFIEROBJ_ALLOC
+#define DRM_NOUVEAU_NOTIFIEROBJ_ALLOC 0x05
+#endif
+#define IOCTL_NOTIFIEROBJ_ALLOC \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_NOTIFIEROBJ_ALLOC, struct notifierobj_alloc)
+
+#define NOTIFY_SIZE	64	/* M2MF writes bytes 16 to 31 */
 #define NUM_PUSH	8
 #define SUFFIX_DWORDS	2	/* the kernel's jump back */
 
@@ -394,6 +407,15 @@ static int create_channel(cel_device *dev)
 		};
 
 		err = cel_drm_ioctl(dev->drm_fd, IOCTL_GROBJ_ALLOC, &obj);
+	}
+	if (!err) {
+		struct notifierobj_alloc ntfy = {
+			.channel = (uint32_t)nv->channel,
+			.handle = NV11_HANDLE_DMA_NOTIFY,
+			.size = NOTIFY_SIZE,
+		};
+
+		err = cel_drm_ioctl(dev->drm_fd, IOCTL_NOTIFIEROBJ_ALLOC, &ntfy);
 	}
 	return err;
 }

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "fake_drm.h"
 
+#include <drm/drm_fourcc.h>
+#include <drm/drm_mode.h>
 #include <drm/nouveau_drm.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -13,6 +15,9 @@
 #define USERD_COOKIE	0x40000000ull
 #define KERNEL_RING	0x1000u		/* where nouveau's own ring would be */
 #define MAX_BO		256
+#define CRTC_ID		31u		/* the second of two */
+#define ENCODER_ID	33u
+#define CONNECTOR_ID	35u		/* the second one, too */
 
 struct bo {
 	bool used;
@@ -21,6 +26,12 @@ struct bo {
 	bool high;
 	uint8_t *mem;		/* nouveau: contents between submits */
 	uint32_t busy;		/* polls until idle */
+	uint32_t tile_pitch;
+};
+
+struct fb {
+	uint32_t bo;		/* handle, 0 = unused */
+	uint32_t width, height, pitch, format;
 };
 
 static struct {
@@ -29,10 +40,15 @@ static struct {
 	struct bo bo[MAX_BO];	/* handle = index + 1 */
 	uint32_t top[3];
 	uint32_t maps;
-	bool open, channel, dead;
+	bool open, channel, dead, notifier;
 	uint32_t userd[NV11_USERD_SIZE / 4];
 	uint32_t objects;
 	struct fake_drm_stats stats;
+	struct fb fb[4];	/* id = index + 50 */
+	uint32_t shown;		/* fb id */
+	uint32_t events;	/* flips to report */
+	bool event_late;	/* the next read is interrupted */
+	struct fake_drm_screen screen;
 	char error[160];
 } k;
 
@@ -109,6 +125,7 @@ static int nv11_gem_new(struct drm_nv11_gem_new *r)
 	b->domain = r->domain;
 	b->size = (uint32_t)r->size;
 	b->offset = k.top[r->domain];
+	b->tile_pitch = r->tile_pitch;
 	k.top[r->domain] += b->size;
 	r->handle = handle;
 	r->gpu_offset = b->offset;
@@ -143,8 +160,175 @@ static int nv11_wait_fence(struct drm_nv11_wait_fence *r)
 				   refuse(ETIME);
 }
 
+static struct fb *find_fb(uint32_t id)
+{
+	return id >= 50 && id < 50 + CEL_ARRAY_SIZE(k.fb) && k.fb[id - 50].bo ? &k.fb[id - 50] : NULL;
+}
+
+/* Fill a caller's array the way the kernel does: all of it or nothing. */
+static void put_ids(uint64_t ptr, uint32_t *count, const void *src, uint32_t n, size_t size)
+{
+	if (*count >= n)
+		memcpy((void *)(uintptr_t)ptr, src, n * size);
+	*count = n;
+}
+
+static const struct drm_mode_modeinfo modes[] = {
+	{ .clock = 31500, .hdisplay = 640, .htotal = 840, .vdisplay = 480, .vtotal = 500,
+	  .vrefresh = 75, .name = "640x480" },
+	{ .clock = 25175, .hdisplay = 640, .htotal = 800, .vdisplay = 480, .vtotal = 525,
+	  .vrefresh = 60, .name = "640x480" },
+	{ .clock = 65000, .hdisplay = 1024, .htotal = 1344, .vdisplay = 768, .vtotal = 806,
+	  .vrefresh = 60, .name = "1024x768" },
+	{ .clock = 44900, .hdisplay = 1024, .htotal = 1264, .vdisplay = 768, .vtotal = 817,
+	  .vrefresh = 87, .flags = DRM_MODE_FLAG_INTERLACE, .name = "1024x768i" },
+};
+
+static int nv11_addfb2(struct drm_mode_fb_cmd2 *r)
+{
+	uint32_t cpp = r->pixel_format == DRM_FORMAT_RGB565 ? 2 : 4;
+	struct bo *b = find_bo(r->handles[0]);
+
+	if (!b || b->domain != NV11_DOMAIN_VRAM_LOW ||
+	    (r->pixel_format != DRM_FORMAT_RGB565 && r->pixel_format != DRM_FORMAT_XRGB8888 &&
+	     r->pixel_format != DRM_FORMAT_ARGB8888) || r->pitches[0] < r->width * cpp ||
+	    (b->tile_pitch && r->pitches[0] != b->tile_pitch) ||
+	    (uint64_t)r->pitches[0] * r->height > b->size || r->flags || r->offsets[0])
+		return violation("bad ADDFB2 %ux%u pitch %u", r->width, r->height, r->pitches[0]);
+	for (uint32_t i = 0; i < CEL_ARRAY_SIZE(k.fb); i++)
+		if (!k.fb[i].bo) {
+			k.fb[i] = (struct fb){ r->handles[0], r->width, r->height, r->pitches[0],
+					       r->pixel_format };
+			r->fb_id = 50 + i;
+			return 0;
+		}
+	return refuse(ENOMEM);
+}
+
+static int nv11_show(uint32_t id, const struct drm_mode_modeinfo *m)
+{
+	const struct fb *f = find_fb(id);
+
+	if (!f)
+		return violation("scanout of unknown framebuffer %u", id);
+	if (m)
+		k.screen.refresh_hz = m->clock * 1000 / m->htotal / m->vtotal;
+	k.screen.width = f->width;
+	k.screen.height = f->height;
+	k.screen.pitch = f->pitch;
+	k.screen.format = f->format;
+	k.screen.pixels = k.gpu.vram.p + find_bo(f->bo)->offset;
+	k.shown = id;
+	return 0;
+}
+
+/* Modesetting; 1 if the request is something else. */
+static int nv11_kms_ioctl(unsigned long request, void *arg)
+{
+	static const uint32_t crtcs[] = { CRTC_ID - 1, CRTC_ID };
+	static const uint32_t connectors[] = { CONNECTOR_ID - 1, CONNECTOR_ID };
+	static const uint32_t encoder = ENCODER_ID;
+
+	switch (request) {
+	case DRM_IOCTL_MODE_GETRESOURCES: {
+		struct drm_mode_card_res *r = arg;
+
+		put_ids(r->crtc_id_ptr, &r->count_crtcs, crtcs, 2, 4);
+		put_ids(r->connector_id_ptr, &r->count_connectors, connectors, 2, 4);
+		put_ids(r->encoder_id_ptr, &r->count_encoders, &encoder, 1, 4);
+		return 0;
+	}
+	case DRM_IOCTL_MODE_GETCONNECTOR: {
+		struct drm_mode_get_connector *r = arg;
+
+		if (r->connector_id == CONNECTOR_ID - 1) {	/* nothing plugged in */
+			r->connection = 2;
+			r->count_modes = r->count_encoders = r->count_props = 0;
+			return 0;
+		}
+		if (r->connector_id != CONNECTOR_ID)
+			return violation("GETCONNECTOR %u", r->connector_id);
+		r->connection = 3;
+		r->count_props = 0;
+		put_ids(r->modes_ptr, &r->count_modes, modes, CEL_ARRAY_SIZE(modes), sizeof(modes[0]));
+		put_ids(r->encoders_ptr, &r->count_encoders, &encoder, 1, 4);
+		return 0;
+	}
+	case DRM_IOCTL_MODE_GETENCODER: {
+		struct drm_mode_get_encoder *r = arg;
+
+		if (r->encoder_id != ENCODER_ID)
+			return violation("GETENCODER %u", r->encoder_id);
+		r->possible_crtcs = 2;
+		return 0;
+	}
+	case DRM_IOCTL_MODE_GETCRTC: {
+		struct drm_mode_crtc *r = arg;
+
+		if (r->crtc_id != CRTC_ID)
+			return violation("GETCRTC %u", r->crtc_id);
+		r->fb_id = k.shown;
+		r->mode_valid = !!k.shown;
+		return 0;
+	}
+	case DRM_IOCTL_MODE_ADDFB2:
+		return nv11_addfb2(arg);
+	case DRM_IOCTL_MODE_RMFB: {
+		uint32_t id = *(uint32_t *)arg;
+		struct fb *f = find_fb(id);
+
+		if (!f || id == k.shown)
+			return violation("RMFB %u, which is %s", id, f ? "on screen" : "unknown");
+		*f = (struct fb){ 0 };
+		return 0;
+	}
+	case DRM_IOCTL_MODE_SETCRTC: {
+		struct drm_mode_crtc *r = arg;
+
+		if (r->crtc_id != CRTC_ID)
+			return violation("SETCRTC on %u", r->crtc_id);
+		k.screen.mode_sets++;
+		if (!r->mode_valid) {
+			if (r->count_connectors || r->fb_id)
+				return violation("SETCRTC: off, but with a framebuffer");
+			k.shown = 0;
+			k.screen.pixels = NULL;
+			return 0;
+		}
+		if (r->count_connectors != 1 ||
+		    *(uint32_t *)(uintptr_t)r->set_connectors_ptr != CONNECTOR_ID)
+			return violation("SETCRTC with other connectors");
+		return nv11_show(r->fb_id, &r->mode);
+	}
+	case DRM_IOCTL_MODE_PAGE_FLIP: {
+		struct drm_mode_crtc_page_flip *r = arg;
+
+		if (r->crtc_id != CRTC_ID || !k.shown || r->reserved ||
+		    !(r->flags & DRM_MODE_PAGE_FLIP_EVENT))
+			return violation("bad PAGE_FLIP");
+		if (k.events)
+			return refuse(EBUSY);
+		if (!k.dead && k.userd[NV11_USERD_DMA_GET / 4] != k.userd[NV11_USERD_DMA_PUT / 4])
+			return violation("flip to a buffer the GPU still draws to");
+		k.events = 1;
+		k.event_late = true;
+		if (r->flags & DRM_MODE_PAGE_FLIP_ASYNC)
+			k.screen.async_flips++;
+		else
+			k.screen.sync_flips++;
+		return nv11_show(r->fb_id, NULL);
+	}
+	default:
+		return 1;
+	}
+}
+
 static int nv11_ioctl(unsigned long request, void *arg)
 {
+	int ret = nv11_kms_ioctl(request, arg);
+
+	if (ret <= 0)
+		return ret;
 	switch (request) {
 	case DRM_IOCTL_NV11_GET_PARAM: {
 		static const uint32_t value[] = { 0x11, VRAM_SIZE, 0, 128, AGP_SIZE, 0x96,
@@ -301,6 +485,10 @@ static int nouveau_pushbuf(struct drm_nouveau_gem_pushbuf *r)
 	return 0;
 }
 
+struct notifierobj_alloc {
+	uint32_t channel, handle, size, offset;
+};
+
 struct grobj_alloc {
 	int channel;
 	uint32_t handle;
@@ -336,6 +524,14 @@ static int nouveau_ioctl(unsigned long request, void *arg)
 		if (r->channel != 3 || (r->handle & 0xffff) != (uint32_t)r->class)
 			return violation("GROBJ_ALLOC class %#x as %#x", r->class, r->handle);
 		k.objects++;
+		return 0;
+	}
+	case DRM_IOWR(DRM_COMMAND_BASE + 0x05, struct notifierobj_alloc): {
+		struct notifierobj_alloc *r = arg;
+
+		if (r->channel != 3 || r->handle != NV11_HANDLE_DMA_NOTIFY || r->size < 32)
+			return violation("NOTIFIEROBJ_ALLOC %#x, %u bytes", r->handle, r->size);
+		k.notifier = true;
 		return 0;
 	}
 	case DRM_IOCTL_NOUVEAU_GEM_NEW:
@@ -398,6 +594,9 @@ static int fake_ioctl(int fd, unsigned long request, void *arg)
 
 		if (!b)
 			return violation("GEM_CLOSE on an unknown handle");
+		for (uint32_t i = 0; i < CEL_ARRAY_SIZE(k.fb); i++)
+			if (k.fb[i].bo == ((struct drm_gem_close *)arg)->handle)
+				return violation("GEM_CLOSE before RMFB");
 		free(b->mem);
 		*b = (struct bo){ 0 };
 		return 0;
@@ -432,6 +631,28 @@ static int fake_munmap(void *p, size_t size)
 	return 0;
 }
 
+static int fake_read(int fd, void *buf, size_t size, int timeout_ms)
+{
+	struct drm_event_vblank ev = {
+		.base = { DRM_EVENT_FLIP_COMPLETE, sizeof(ev) },
+		.crtc_id = CRTC_ID,
+	};
+
+	if (fd != FAKE_FD || !k.open || timeout_ms <= 0)
+		return violation("bad read");
+	if (!k.events)
+		return refuse(ETIME);
+	if (k.event_late) {
+		k.event_late = false;
+		return refuse(EINTR);
+	}
+	if (size < sizeof(ev))
+		return violation("event does not fit");
+	k.events = 0;
+	memcpy(buf, &ev, sizeof(ev));
+	return sizeof(ev);
+}
+
 void fake_drm_install(enum fake_driver driver)
 {
 	saved = cel_drm;
@@ -445,6 +666,7 @@ void fake_drm_install(enum fake_driver driver)
 		.ioctl = fake_ioctl,
 		.mmap = fake_mmap,
 		.munmap = fake_munmap,
+		.read = fake_read,
 	};
 }
 
@@ -455,9 +677,13 @@ const char *fake_drm_remove(void)
 	cel_drm = saved;
 	for (int i = 0; i < MAX_BO; i++)
 		leaked += k.bo[i].used;
+	if (k.shown || k.events)
+		violation("the display was left %s", k.shown ? "on" : "with an unread event");
 	if (leaked || k.maps || k.open || k.channel)
 		violation("leaked %u buffers, %u mappings%s%s", leaked, k.maps,
 			  k.open ? ", the descriptor" : "", k.channel ? ", the channel" : "");
+	if (k.driver == FAKE_NOUVEAU && !k.notifier)
+		violation("M2MF never got its notifier");
 	if (k.driver == FAKE_NOUVEAU && k.objects != 7)
 		violation("%u engine objects created instead of 7", k.objects);
 	sw_gpu_fini(&k.gpu);
@@ -474,4 +700,9 @@ void fake_drm_hang(void)
 struct fake_drm_stats fake_drm_get_stats(void)
 {
 	return k.stats;
+}
+
+struct fake_drm_screen fake_drm_get_screen(void)
+{
+	return k.screen;
 }

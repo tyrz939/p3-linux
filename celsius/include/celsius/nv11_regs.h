@@ -88,8 +88,8 @@
 #define NV10TCL_RT_FORMAT			0x0208
 #define   NV10TCL_RT_FORMAT_TYPE_LINEAR		0x00000100
 #define   NV10TCL_RT_FORMAT_TYPE_SWIZZLED	0x00000200
-#define   NV10TCL_RT_FORMAT_DEPTH_Z24S8		0x00000000
-#define   NV10TCL_RT_FORMAT_DEPTH_Z16		0x00000010
+/* No depth format: R5G6B5 comes with Z16, the 32-bit formats with Z24S8. NV11
+ * answers the 0x10 that nouveau sets for Z16 with DATA_ERROR. */
 #define   NV10TCL_RT_FORMAT_COLOR_R5G6B5	0x00000003
 #define   NV10TCL_RT_FORMAT_COLOR_X8R8G8B8	0x00000005
 #define   NV10TCL_RT_FORMAT_COLOR_A8R8G8B8	0x00000008
@@ -119,7 +119,7 @@
 #define NV10TCL_TX_FORMAT(i)			(0x0220 + 4 * (i))
 #define   NV10TCL_TX_FORMAT_DMA0		0x00000001
 #define   NV10TCL_TX_FORMAT_DMA1		0x00000002
-#define   NV10TCL_TX_FORMAT_CUBE_MAP		0x00000004
+#define   NV10TCL_TX_FORMAT_CUBE_MAP		0x00000004	/* direction is (s, t, q); r is ignored */
 #define   NV10TCL_TX_FORMAT_ORIGIN_CORNER	0x00000050	/* D3D/GL texel origin */
 #define   NV10TCL_TX_FORMAT_FORMAT_SHIFT	7
 #define   NV10TCL_TX_FORMAT_FORMAT_MASK		0x00000f80
@@ -532,14 +532,20 @@
 #define NV15_BLIT_POINT_OUT			0x0304
 #define NV15_BLIT_SIZE				0x0308	/* h << 16 | w */
 
+/* The limits are measured on NV11: one more raises DATA_ERROR. Without a valid
+ * DMA_NOTIFY object the engine copies, then hangs with STATE_INVALID. */
+#define NV03_M2MF_DMA_NOTIFY			0x0180
 #define NV03_M2MF_DMA_IN			0x0184
 #define NV03_M2MF_DMA_OUT			0x0188
 #define NV03_M2MF_OFFSET_IN			0x030c
 #define NV03_M2MF_OFFSET_OUT			0x0310
 #define NV03_M2MF_PITCH_IN			0x0314
 #define NV03_M2MF_PITCH_OUT			0x0318
+#define   NV03_M2MF_PITCH_MAX			32767u
 #define NV03_M2MF_LINE_LENGTH_IN		0x031c
-#define NV03_M2MF_LINE_COUNT			0x0320	/* 1..2047 */
+#define   NV03_M2MF_LINE_LENGTH_MAX		0x3fffffu
+#define NV03_M2MF_LINE_COUNT			0x0320
+#define   NV03_M2MF_LINE_COUNT_MAX		2047u
 #define NV03_M2MF_FORMAT			0x0324
 #define   NV03_M2MF_FORMAT_BYTES		0x0101
 #define NV03_M2MF_BUF_NOTIFY			0x0328	/* starts the copy */

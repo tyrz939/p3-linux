@@ -148,8 +148,15 @@ cel_state *cel_state_bake(cel_device *dev, const cel_state_desc *desc)
 	state->info.needs_normal_matrix = desc->lighting ||
 					  texgen_uses_normal(desc->sampler[0].texgen) ||
 					  texgen_uses_normal(desc->sampler[1].texgen);
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < 2; i++) {
+		const cel_sampler *samp = &desc->sampler[i];
+		bool cube = desc->tex[i] && desc->tex[i]->desc.kind == CEL_TEX_CUBE;
+		bool user = samp->matrix || samp->texgen;
+
 		state->info.tex[i] = desc->tex[i] ? desc->tex[i]->buf : NULL;
+		state->info.tx_matrix[i] = user || (cube && !samp->cube_q);
+		state->info.tx_form[i] = !cube ? CEL_TX_USER : user ? CEL_TX_USER_CUBE : CEL_TX_CUBE;
+	}
 	state->info.uses_depth = desc->depth != CEL_DEPTH_OFF;
 	state->info.uses_stencil = st->enable;
 	if (!cel_stream_reserve(s, 128))
@@ -228,7 +235,7 @@ cel_state *cel_state_bake(cel_device *dev, const cel_state_desc *desc)
 		for (uint32_t c = 0; c < 4; c++)
 			cs_out(s, texgen_mode(desc->sampler[u].texgen, c));
 	for (uint32_t u = 0; u < 2; u++)
-		cs_out(s, desc->sampler[u].matrix || desc->sampler[u].texgen);
+		cs_out(s, state->info.tx_matrix[u]);
 
 	if (s->err)
 		goto fail;

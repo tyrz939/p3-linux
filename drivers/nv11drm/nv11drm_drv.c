@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
  * nv11drm - DRM driver for one GeForce2 MX (NV11), or the NV15 that Bochs
- * emulates. Render only: whatever mode the BIOS or vesafb set stays on screen.
+ * emulates. NV11 also gets modesetting (nv11drm_disp.c); on NV15 whatever mode
+ * the BIOS or vesafb set stays on screen.
  *
  * This file: PCI probe, chip detection, engine reset, interrupts, shutdown and
  * debugfs.
@@ -103,13 +104,13 @@ static void nv11_timer_init(struct nv11_device *nv, u32 n, u32 d)
 	nv_wr32(nv, NV_PTIMER_DENOMINATOR, d);
 }
 
-/* Interrupt sources this driver never uses. */
+/* Interrupt sources this driver never uses. Head 0 belongs to nv11drm_disp.c. */
 static void nv11_mask_unused_irqs(struct nv11_device *nv)
 {
 	int heads = nv->chipset == 0x11 ? 2 : 1;
 	int i;
 
-	for (i = 0; i < heads; i++) {
+	for (i = nv->disp ? 1 : 0; i < heads; i++) {
 		nv_wr32(nv, NV_PCRTC_INTR_EN_0(i), 0);
 		nv_wr32(nv, NV_PCRTC_INTR_0(i), 0xffffffff);
 	}
@@ -235,6 +236,7 @@ static irqreturn_t nv11_irq(int irq, void *arg)
 {
 	struct nv11_device *nv = arg;
 	irqreturn_t ret = IRQ_NONE;
+	bool vblank = false;
 	u32 stat, unused;
 
 	spin_lock(&nv->hw_lock);
@@ -261,6 +263,12 @@ static irqreturn_t nv11_irq(int irq, void *arg)
 		nv_wr32(nv, NV_PBUS_INTR_0, bus);
 	}
 
+	if ((stat & NV_PMC_INTR_PCRTC0) && nv->disp) {
+		nv_wr32(nv, NV_PCRTC_INTR_0(0), NV_PCRTC_INTR_VBLANK);
+		stat &= ~NV_PMC_INTR_PCRTC0;
+		vblank = true;
+	}
+
 	unused = stat & (NV_PMC_INTR_PCRTC0 | NV_PMC_INTR_PCRTC1 | NV_PMC_INTR_PVIDEO |
 			 NV_PMC_INTR_PTIMER);
 	if (unused) {
@@ -273,6 +281,9 @@ rearm:
 	nv_wr32(nv, NV_PMC_INTR_EN_0, 1);
 out:
 	spin_unlock(&nv->hw_lock);
+	/* Takes the DRM event and vblank locks, which must not nest in ours. */
+	if (vblank)
+		nv11_disp_vblank(nv);
 	return ret;
 }
 
@@ -312,6 +323,11 @@ static int nv11_status_show(struct seq_file *m, void *unused)
 	}
 	mutex_unlock(&nv->mm_lock);
 
+	if (nv->disp)
+		nv11_disp_show(nv, m);
+	else
+		seq_puts(m, "display:    render only\n");
+
 	mutex_lock(&nv->lock);
 	seq_printf(m, "channels:   %d active%s\n", ch->active, nv->halted ? " (GPU halted)" : "");
 	if (nv->halted) {
@@ -321,14 +337,15 @@ static int nv11_status_show(struct seq_file *m, void *unused)
 		return 0;
 	}
 	if (ch->active) {
+		u32 get, put;
+
+		nv11_channel_get_put(nv, &get, &put);
 		rcu_read_lock();
 		pid = pid_nr(rcu_dereference(ch->owner->pid));
 		rcu_read_unlock();
 		seq_printf(m, "channel %u:  pid %d get %08x put %08x ref %08x%s\n", ch->chid,
-			   pid,
-			   nv_rd32(nv, NV_USERD(ch->chid) + NV11_USERD_DMA_GET),
-			   nv_rd32(nv, NV_USERD(ch->chid) + NV11_USERD_DMA_PUT),
-			   nv_rd32(nv, NV_USERD(ch->chid) + NV11_USERD_REFERENCE),
+			   pid, get, put,
+			   nv11_channel_reference(nv),
 			   ch->dead ? " DEAD" : "");
 	}
 
@@ -395,18 +412,24 @@ static const struct drm_ioctl_desc nv11_ioctls[] = {
 };
 
 static const struct drm_driver nv11_drm_driver = {
-	.driver_features = DRIVER_GEM | DRIVER_RENDER,
+	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_MODESET | DRIVER_ATOMIC,
 	.fops = &nv11_fops,
 	.ioctls = nv11_ioctls,
 	.num_ioctls = ARRAY_SIZE(nv11_ioctls),
 	.name = NV11_DRM_NAME,
 	.desc = "GeForce2 MX (NV11) / NV15 Celsius",
-	.date = "20261229",
+	.date = "20261230",
 	.major = 1,
-	.minor = 0,
+	.minor = 1,
 };
 
 /* --------------------------------------------------------------------- PCI */
+
+/* Runs after the last file, and so the last mapping of the page, is gone. */
+static void nv11_snapshot_free(struct drm_device *drm, void *page)
+{
+	free_page((unsigned long)page);
+}
 
 static int nv11_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -429,6 +452,13 @@ static int nv11_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = drmm_mutex_init(&nv->drm, &nv->lock);
 	if (!ret)
 		ret = drmm_mutex_init(&nv->drm, &nv->mm_lock);
+	if (ret)
+		return ret;
+	nv->chan.stopped = true;
+	nv->chan.snapshot = (u32 *)get_zeroed_page(GFP_KERNEL);
+	if (!nv->chan.snapshot)
+		return -ENOMEM;
+	ret = drmm_add_action_or_reset(&nv->drm, nv11_snapshot_free, nv->chan.snapshot);
 	if (ret)
 		return ret;
 
@@ -491,6 +521,10 @@ static int nv11_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	nv11_banner(nv);
 
+	ret = nv11_disp_init(nv);
+	if (ret)
+		goto quiesce;
+
 	pci_set_drvdata(pdev, nv);
 	ret = drm_dev_register(&nv->drm, 0);
 	if (ret)
@@ -498,9 +532,11 @@ static int nv11_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	nv->debugfs = debugfs_create_dir(NV11_DRM_NAME, NULL);
 	debugfs_create_file("status", 0444, nv->debugfs, nv, &nv11_status_fops);
+	nv11_disp_probe(nv);
 	return 0;
 
 quiesce:
+	nv11_disp_fini(nv);
 	nv11_quiesce(nv);
 	return ret;
 }
@@ -510,6 +546,7 @@ static void nv11_remove(struct pci_dev *pdev)
 	struct nv11_device *nv = pci_get_drvdata(pdev);
 
 	debugfs_remove_recursive(nv->debugfs);
+	nv11_disp_fini(nv);
 	nv11_quiesce(nv);
 	drm_dev_unplug(&nv->drm);
 }
@@ -521,6 +558,7 @@ static void nv11_shutdown(struct pci_dev *pdev)
 
 	if (!nv)
 		return;
+	nv11_disp_fini(nv);
 	nv11_quiesce(nv);
 	drm_info(&nv->drm, "GPU halted, bus mastering off\n");
 }

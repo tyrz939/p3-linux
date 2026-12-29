@@ -2,18 +2,22 @@
 /*
  * Scene 2: DOT3 Relic Chamber.
  *
- * One ambient pass primes depth. Then, for each of three point lights and
- * inside the light's scissor rectangle:
+ * One ambient pass primes depth. Its light never moves, so relief and T&L accents
+ * are in the texture and in the vertex colours. Then:
  *
- *   shadow   stencil volumes, z-fail; every silhouette vertex exists twice in
- *            video memory with weights 1 and 0, and modelview 1 pushes the
- *            second copy away from the light. The CPU only writes indices.
- *   falloff  alpha = 1 - (x^2 + y^2) - z^2 from a 2D and a 1D map
- *   diffuse  alpha *= N.L, normal map against a normalisation cube map
- *   colour   rgb += alpha * albedo * light
- *   gloss    rgb += (N.H)^n * gloss * light
+ *   shadows  stencil volumes of all three lights at once. Every light owns a few
+ *            stencil bits; volumes that may overlap get different ones, so faces can
+ *            be counted modulo two: INVERT, front and back faces in one draw, no
+ *            clear between lights. Counting is z-pass, which gets by without caps,
+ *            and z-fail for volumes that the eye is in. Every silhouette vertex
+ *            exists twice in video memory with weights 1 and 0, and modelview 1
+ *            pushes the second copy away from the light. The CPU only writes indices.
+ *   light    one pass each, with both general combiners and the final one full:
+ *            rgb += (N.L + (N.H)^n) * albedo * light * falloff
+ *            L and falloff travel in the primary colour, H in the secondary one.
  *
- * Everything runs with vertex weighting on, so all passes round depth alike.
+ * Only the volumes are drawn with vertex weighting. That rounds their depth
+ * differently, which is harmless: casters sit well inside what they stand for.
  *
  * All vertices come from video memory. The per-light vectors are computed at the
  * start of a frame, staged in AGP memory and copied over; meshes are cut into
@@ -34,15 +38,13 @@ struct basis4 {
 };
 
 /*
- * Tangent-space vectors, unnormalised. Only their direction matters to the cube
- * map, so integers do, as long as one scale serves the whole mesh.
+ * Tangent-space unit vectors, packed for EXPAND_NORMAL. The mesh is fine enough
+ * for the combiners to do without a normalisation cube map.
  */
-struct light_vtx {	/* 20 bytes */
-	int16_t l[4], h[4];
-	uint32_t c;
+struct light_vtx {
+	uint32_t l;	/* to the light; alpha = falloff */
+	uint32_t h;	/* half vector */
 };
-#define L_SCALE		1000.0f		/* up to 32 m */
-#define H_SCALE		16000.0f	/* sum of two unit vectors */
 
 /* Closed triangle mesh with edge adjacency. */
 struct caster {
@@ -60,11 +62,12 @@ struct caster {
 struct chamber {
 	struct pm_gmesh mesh[NUM_MAT], orb;
 	struct basis4 *basis[NUM_MAT];
-	struct caster stone, pillars;
-	const struct pm_state *ambient[NUM_MAT], *diffuse[NUM_MAT], *color[NUM_MAT], *gloss[NUM_MAT];
-	const struct pm_state *falloff, *vol_back, *vol_front, *runes, *s_orb, *s_glow, *s_star;
+	struct caster stone, pillar;
+	const struct pm_state *ambient[NUM_MAT], *light[NUM_MAT];
+	const struct pm_state *vol_zpass, *vol_zfail, *runes, *s_orb, *s_glow, *s_star;
 	cel_buffer *light_vb;		/* light_vtx in video memory, two frames */
 	uint32_t light_half;
+	float shine[NUM_MAT];
 	uint32_t off[NUM_LIGHTS][NUM_MAT];
 	uint8_t seen[NUM_MAT][MAX_CHUNKS], lit[NUM_LIGHTS][NUM_MAT][MAX_CHUNKS];
 };
@@ -81,28 +84,31 @@ struct point {
 #define BAY		6.0f
 #define NUM_BAYS	4
 #define PILLAR_R	0.62f
+#define NUM_PILLARS	4
+#define BURIED		0.5f		/* the dais covers the foot of the obelisk up to here */
 
-static const float pillar_at[4][2] = { { -3.9f, 3.0f }, { 3.9f, 3.0f }, { -3.9f, -4.6f }, { 3.9f, -4.6f } };
+static const float pillar_at[NUM_PILLARS][2] = { { -3.9f, 3.0f }, { 3.9f, 3.0f }, { -3.9f, -4.6f }, { 3.9f, -4.6f } };
 
 /* ============================================================ relief maps */
 
 struct relief {
 	uint32_t w, h;
-	float *height, *gloss;
-	struct pm_img albedo;
+	float *height;
+	struct pm_img albedo;	/* also how much it shines, times .shine */
+	float bumps, shine;
 };
 
-static struct relief relief_new(struct pm_app *a, uint32_t w, uint32_t h)
+static struct relief relief_new(struct pm_app *a, uint32_t w, uint32_t h, float bumps, float shine)
 {
-	return (struct relief){ w, h, pm_alloc(a, w * h * sizeof(float)),
-				pm_alloc(a, w * h * sizeof(float)), pm_img_new(w, h) };
+	return (struct relief){ .w = w, .h = h, .height = pm_alloc(a, w * h * sizeof(float)),
+				.albedo = pm_img_new(w, h), .bumps = bumps, .shine = shine };
 }
 
 /* Bevelled ashlar with chipped edges and tooling marks. */
 static struct relief masonry(struct pm_app *a)
 {
 	const uint32_t n = 512;
-	struct relief r = relief_new(a, n, n);
+	struct relief r = relief_new(a, n, n, 5.5f, 0.20f);
 
 	for (uint32_t i = 0; i < n * n; i++) {
 		float x = (float)(i % n) / (float)n * 2, y = (float)(i / n) / (float)n * 4;
@@ -120,7 +126,6 @@ static struct relief masonry(struct pm_app *a)
 			      0.30f * smooth(0.22f, 0.55f, pit);
 		c = vmul(c, (1 + grain * 0.7f + pit * 0.35f) * (0.30f + 0.70f * bevel));
 		r.albedo.px[i] = argb(c, 1);
-		r.gloss[i] = (0.18f + 0.22f * tone) * bevel;
 	}
 	return r;
 }
@@ -129,7 +134,7 @@ static struct relief masonry(struct pm_app *a)
 static struct relief bronze(struct pm_app *a)
 {
 	const uint32_t n = 512;
-	struct relief r = relief_new(a, n, n);
+	struct relief r = relief_new(a, n, n, 4.2f, 0.55f);
 
 	for (uint32_t i = 0; i < n * n; i++) {
 		float x = (float)(i % n) / (float)n * 2, y = (float)(i / n) / (float)n * 2;
@@ -147,7 +152,6 @@ static struct relief bronze(struct pm_app *a)
 			      sqrtf(rivet) * 0.55f;
 		c = vlerp(c, v3(0.28f, 0.42f, 0.34f), patina * inner * 0.55f);
 		r.albedo.px[i] = argb(vmul(c, 0.25f + 0.75f * plate), 1);
-		r.gloss[i] = plate * (0.95f - 0.5f * patina * inner);
 	}
 	return r;
 }
@@ -189,7 +193,7 @@ static float glyph(float x, float y, uint32_t id)
 static struct relief monolith(struct pm_app *a, struct pm_img *glow)
 {
 	const uint32_t w = 256, h = 1024;
-	struct relief r = relief_new(a, w, h);
+	struct relief r = relief_new(a, w, h, 3.6f, 0.60f);
 
 	*glow = pm_img_new(w, h);
 	for (uint32_t i = 0; i < w * h; i++) {
@@ -226,7 +230,6 @@ static struct relief monolith(struct pm_app *a, struct pm_img *glow)
 		c = vmul(v3(0.40f, 0.38f, 0.44f), 1 + grain * 0.8f);
 		c = vlerp(c, v3(0.75f, 0.56f, 0.28f), frame * 0.8f);	/* gilded frame */
 		r.albedo.px[i] = argb(vmul(c, 1 - 0.55f * carve), 1);
-		r.gloss[i] = (0.75f + 0.25f * frame) * (1 - 0.7f * carve);
 		glow->px[i] = argb(vlerp(v3(0, 0, 0), v3(1, 0.66f, 0.20f), light), 1);
 	}
 	return r;
@@ -235,7 +238,7 @@ static struct relief monolith(struct pm_app *a, struct pm_img *glow)
 static struct relief granite(struct pm_app *a)
 {
 	const uint32_t n = 256;
-	struct relief r = relief_new(a, n, n);
+	struct relief r = relief_new(a, n, n, 1.6f, 0.32f);
 
 	for (uint32_t i = 0; i < n * n; i++) {
 		float x = (float)(i % n) / (float)n * 4, y = (float)(i / n) / (float)n * 4;
@@ -245,7 +248,6 @@ static struct relief granite(struct pm_app *a)
 
 		r.height[i] = joint * 0.7f + grain * 0.13f + big * 0.25f;
 		r.albedo.px[i] = argb(vmul(c, (1 + grain * 0.8f) * (0.4f + 0.6f * joint)), 1);
-		r.gloss[i] = 0.45f * joint;
 	}
 	return r;
 }
@@ -429,13 +431,41 @@ static void occlusion(struct pm_mesh *m)
 		if (v->n[1] > 0.7f && y < 0.05f) {
 			k *= 0.35f + 0.65f * smooth(0, 1.6f, side);
 			k *= 0.40f + 0.60f * smooth(2.9f, 4.0f, r);
-			for (int p = 0; p < 4; p++) {
+			for (int p = 0; p < NUM_PILLARS; p++) {
 				float dx = x - pillar_at[p][0], dz = z - pillar_at[p][1];
 
 				k *= 0.4f + 0.6f * smooth(0.8f, 1.7f, sqrtf(dx * dx + dz * dz));
 			}
 		}
 		v->c = argb(v3(k, k, k), 1);
+	}
+}
+
+struct accent { bool sun; vec3 at, color; float reach; };	/* at: position, or where it shines */
+
+static const struct accent accent[4] = {
+	{ true, { 0.2f, -1, -0.5f }, { 0.10f, 0.13f, 0.24f }, 0 },
+	{ false, { -6.6f, 1.2f, 2 }, { 0.8f, 0.36f, 0.10f }, 4 },
+	{ false, { 6.6f, 1.2f, -4 }, { 0.75f, 0.36f, 0.12f }, 4 },
+	{ false, { -6.6f, 1.2f, -4 }, { 0.45f, 0.2f, 0.75f }, 4 },
+};
+static const vec3 ambient = { 0.15f, 0.12f, 0.17f };
+
+/* Turn the occlusion in the vertex colours of an immobile mesh into light. */
+static void accents(struct pm_mesh *m)
+{
+	for (uint32_t i = 0; i < m->nv; i++) {
+		struct pm_build_vtx *v = &m->v[i];
+		const vec3 p = v3(v->p[0], v->p[1], v->p[2]), n = v3(v->n[0], v->n[1], v->n[2]);
+		vec3 sum = ambient;
+
+		for (uint32_t k = 0; k < PM_COUNT(accent); k++) {
+			const struct accent *l = &accent[k];
+
+			sum = vadd(sum, l->sun ? pm_shade_dir(n, l->at, l->color) :
+						 pm_shade_point(p, n, l->at, l->color, l->reach));
+		}
+		v->c = argb(vscale(sum, rgb(v->c)), 1);
 	}
 }
 
@@ -539,8 +569,12 @@ static void caster_init(struct pm_app *a, struct caster *c, const struct pm_mesh
 	}
 }
 
-/* light is in the caster's object space. Returns the number of indices. */
-static uint32_t caster_volume(struct caster *c, vec3 light, uint32_t *verts)
+/*
+ * light is in the caster's object space. Returns the number of indices. The caps are
+ * the lit faces and their extruded copies. Without the near one, edges buried in the
+ * floor or above the vault are left out, too: nobody sees the faces they make.
+ */
+static uint32_t caster_volume(struct caster *c, vec3 light, bool near_cap, bool far_cap, uint32_t *verts)
 {
 	uint16_t *o = c->idx;
 
@@ -555,19 +589,18 @@ static uint32_t caster_volume(struct caster *c, vec3 light, uint32_t *verts)
 		c->lit[t] = vdot(n, vsub(light, c->p[i[0]])) > 0;
 		if (!c->lit[t])
 			continue;
-		*o++ = NEAR(i[0]);
-		*o++ = NEAR(i[1]);
-		*o++ = NEAR(i[2]);
-		*o++ = FAR(i[2]);
-		*o++ = FAR(i[1]);
-		*o++ = FAR(i[0]);
-		*verts += 6;
+		for (int k = 0; near_cap && k < 3; k++)
+			*o++ = NEAR(i[k]);
+		for (int k = 2; far_cap && k >= 0; k--)
+			*o++ = FAR(i[k]);
+		*verts += near_cap * 3 + far_cap * 3;
 	}
 	for (uint32_t e = 0; e < c->ne; e++) {
 		bool l0 = c->lit[c->edge[e].t0], l1 = c->lit[c->edge[e].t1];
 		uint16_t x = l0 ? c->edge[e].a : c->edge[e].b, y = l0 ? c->edge[e].b : c->edge[e].a;
 
-		if (l0 == l1)
+		if (l0 == l1 || (!near_cap && (fmaxf(c->p[x].y, c->p[y].y) < BURIED ||
+					       fminf(c->p[x].y, c->p[y].y) > SPRING + RISE)))
 			continue;
 		*o++ = NEAR(x);
 		*o++ = FAR(x);
@@ -617,89 +650,93 @@ static void hull(struct pm_mesh *m, const float (*ring)[2], int rings, int sides
 
 #define NORMAL(s)	((s) | CEL_RC_EXPAND_NORMAL)
 
-/* albedo * primary * relief * 2, where relief is lit from a fixed tangent-space side */
-static const cel_rc_desc rc_ambient = {
+/*
+ * TEX0 = normals, TEX1 = albedo and gloss in one, primary = L and falloff,
+ * secondary = H, CONST0 = light, CONST1 = its highlight. With s = N.H the highlight
+ * is 2 s (2 s - 1) - 1, which reaches zero 36 degrees off and half its height at 24.
+ * Blending multiplies everything by the falloff.
+ */
+static const cel_rc_desc rc_light = {
 	.num_stages = 2,
-	.stage[0].rgb = { .a = NORMAL(CEL_RC_TEX0), .b = NORMAL(CEL_RC_CONST0),
-			  .out_ab = CEL_RC_SPARE0, .dot_ab = true },
-	.stage[1].rgb = { .a = CEL_RC_SPARE0, .b = CEL_RC_PRIMARY, .out_ab = CEL_RC_SPARE0,
-			  .scale = CEL_RC_SCALE_2 },
-	.a = CEL_RC_SPARE0, .b = CEL_RC_TEX1,
-	.color0 = 0xff9a3ae0,
+	.stage[0].rgb = { .a = NORMAL(CEL_RC_TEX0), .b = NORMAL(CEL_RC_PRIMARY), .out_ab = CEL_RC_SPARE0,
+			  .c = NORMAL(CEL_RC_TEX0), .d = NORMAL(CEL_RC_SECONDARY), .out_cd = CEL_RC_SPARE1,
+			  .dot_ab = true, .dot_cd = true },
+	.stage[1] = {
+		.rgb = { .a = CEL_RC_SPARE0, .b = CEL_RC_TEX1, .out_ab = CEL_RC_SPARE0,
+			 .c = CEL_RC_TEX1, .d = CEL_RC_CONST1, .out_cd = CEL_RC_SPARE1,
+			 .scale = CEL_RC_SCALE_2 },
+		.alpha = { .a = NORMAL(CEL_RC_SPARE1), .b = CEL_RC_SPARE1, .out_ab = CEL_RC_SPARE1,
+			   .bias = true, .scale = CEL_RC_SCALE_2 },
+	},
+	.a = CEL_RC_CONST0, .b = CEL_RC_SPARE0,
+	.d = CEL_RC_E_TIMES_F, .e = CEL_RC_SPARE1 | CEL_RC_ALPHA, .f = CEL_RC_SPARE1,
+	.g = CEL_RC_PRIMARY | CEL_RC_ALPHA,
 };
 
-/* rgb += albedo * light * 2, scaled by destination alpha */
-static const cel_rc_desc rc_color = {
-	.num_stages = 1,
-	.stage[0].rgb = { .a = CEL_RC_TEX0, .b = CEL_RC_CONST0, .out_ab = CEL_RC_SPARE0,
-			  .scale = CEL_RC_SCALE_2 },
-	.a = CEL_RC_ONE, .b = CEL_RC_SPARE0,
-};
+static cel_stencil volume_stencil(uint32_t zfail, uint32_t zpass, uint8_t bit)
+{
+	return (cel_stencil){ .enable = true, .func = NV_CMP_ALWAYS, .read_mask = 0xff, .write_mask = bit,
+			      .fail = NV_STENCIL_KEEP, .zfail = zfail, .zpass = zpass };
+}
 
-/* s = N.H, then (2 s^2 - 1)^2 * gloss * primary: about the 14th power */
-static const cel_rc_desc rc_gloss = {
-	.num_stages = 2,
-	.stage[0].rgb = { .a = NORMAL(CEL_RC_TEX0), .b = NORMAL(CEL_RC_TEX1),
-			  .out_ab = CEL_RC_SPARE0, .dot_ab = true,
-			  .c = CEL_RC_TEX0 | CEL_RC_ALPHA, .d = CEL_RC_PRIMARY, .out_cd = CEL_RC_SPARE1 },
-	.stage[1].rgb = { .a = CEL_RC_SPARE0, .b = CEL_RC_SPARE0, .out_ab = CEL_RC_SPARE0,
-			  .bias = true, .scale = CEL_RC_SCALE_2 },
-	.a = CEL_RC_E_TIMES_F, .b = CEL_RC_SPARE1, .e = CEL_RC_SPARE0, .f = CEL_RC_SPARE0,
-};
-
+/* read_mask: the bits of the light. */
 static const cel_stencil unshadowed = {
 	.enable = true, .func = NV_CMP_EQUAL, .ref = 0, .read_mask = 0xff,
 	.fail = NV_STENCIL_KEEP, .zfail = NV_STENCIL_KEEP, .zpass = NV_STENCIL_KEEP,
 };
 
-static const struct pm_state *volume_state(struct pm_app *a, cel_cull_mode cull, uint32_t zfail)
+static const struct pm_state *volume_state(struct pm_app *a, uint32_t zfail, uint32_t zpass)
 {
 	return pm_state(a, &(cel_state_desc){
-		.depth = CEL_DEPTH_LESS_NOWRITE, .cull = cull, .color_write_disable = CEL_NO_COLOR,
-		.stencil = { .enable = true, .func = NV_CMP_ALWAYS, .read_mask = 0xff,
-			     .write_mask = 0xff, .fail = NV_STENCIL_KEEP, .zfail = zfail,
-			     .zpass = NV_STENCIL_KEEP },
+		.depth = CEL_DEPTH_LESS_NOWRITE, .color_write_disable = CEL_NO_COLOR,
+		.stencil = volume_stencil(zfail, zpass, 0xff),
 	});
 }
 
-static void bake_material(struct pm_app *a, struct chamber *c, enum material id, struct relief r,
-			  float strength)
+/* The albedo as the ambient pass sees it: relief lit from a fixed tangent-space side. */
+static struct pm_img ambient_map(struct pm_img albedo, struct pm_img normal)
 {
-	cel_texture *normal = pm_texture(a, pm_normal_map(r.height, r.gloss, r.w, r.h, strength),
-					 PM_TEX_NORMAL);
-	cel_texture *albedo = pm_texture(a, r.albedo, PM_TEX_DXT1);
-	cel_state_desc d = {
-		.combiner = &rc_ambient, .tex = { normal, albedo }, .depth = CEL_DEPTH_LEQUAL,
-		.cull = CEL_CULL_BACK, .lighting = true, .normalize = true,
-		.color_material = CEL_CM_AMBIENT | CEL_CM_DIFFUSE,
-	};
+	const vec3 side = v3(0.21f, -0.545f, 0.757f);
+	struct pm_img img = pm_img_new(albedo.w, albedo.h);
 
-	c->ambient[id] = pm_state(a, &d);
-	d = (cel_state_desc){
-		.combiner = &cel_rc_dot3_diffuse, .tex = { normal, a->norm_cube },
+	for (uint32_t i = 0; i < img.w * img.h; i++) {
+		const vec3 n = vsub(vmul(rgb(normal.px[i]), 2), v3(1, 1, 1));
+
+		img.px[i] = argb(vmul(rgb(albedo.px[i]), satf(vdot(n, side))), 1);
+	}
+	return img;
+}
+
+static void bake_material(struct pm_app *a, struct chamber *c, enum material id, struct relief r)
+{
+	const struct pm_img relief = pm_normal_map(r.height, NULL, r.w, r.h, r.bumps);
+	cel_texture *prelit = pm_texture(a, ambient_map(r.albedo, relief), PM_TEX_DXT1);
+	/* rough stone and hammered metal hide what the compression does to normals */
+	cel_texture *normal = pm_texture(a, relief, PM_TEX_NORMAL | PM_TEX_DXT1);
+	cel_texture *albedo = pm_texture(a, r.albedo, PM_TEX_DXT1);
+	const bool turns = id == MONOLITH;	/* the accents have to be live there */
+
+	c->shine[id] = r.shine;
+	c->ambient[id] = pm_state(a, &(cel_state_desc){
+		.combiner = &pm_rc_lit2x, .tex = { prelit }, .sampler[0].min = PM_BILINEAR,
+		.depth = CEL_DEPTH_LEQUAL, .cull = CEL_CULL_BACK, .lighting = turns, .normalize = turns,
+		.color_material = turns ? CEL_CM_AMBIENT | CEL_CM_DIFFUSE : 0,
+	});
+	c->light[id] = pm_state(a, &(cel_state_desc){
+		.combiner = &rc_light, .tex = { normal, albedo },
+		.sampler = { { .min = PM_BILINEAR }, { .min = PM_BILINEAR } },
 		.depth = CEL_DEPTH_LEQUAL_NOWRITE, .cull = CEL_CULL_BACK, .stencil = unshadowed,
-		.blend = CEL_BLEND(NV_BLEND_DST_ALPHA, NV_BLEND_ZERO),
-		.color_write_disable = CEL_NO_RGB,
-	};
-	c->diffuse[id] = pm_state(a, &d);
-	d.combiner = &rc_gloss;
-	d.blend = CEL_BLEND_ADD;
-	d.color_write_disable = CEL_NO_ALPHA;
-	c->gloss[id] = pm_state(a, &d);
-	d.combiner = &rc_color;
-	d.blend = CEL_BLEND_DST_ALPHA_ADD;
-	d.tex[0] = albedo;
-	d.tex[1] = NULL;
-	c->color[id] = pm_state(a, &d);
+		.blend = CEL_BLEND_ALPHA_ADD, .secondary_color = true,
+		.alpha_func = NV_CMP_GREATER, .alpha_ref = 1,
+	});
 }
 
 static void *dot3_init(struct pm_app *a)
 {
 	struct chamber *c = pm_alloc(a, sizeof(*c));
-	cel_texture *att2, *att1, *glow;
+	cel_texture *glow;
 	struct pm_img runes;
 	struct pm_mesh m;
-	int err;
 
 	/* walls with alcoves, vault, end walls */
 	pm_mesh_init(&m, 0.75f, 0.30f);
@@ -718,6 +755,7 @@ static void *dot3_init(struct pm_app *a)
 	pm_end_chunk(&m);
 	vault(&m);
 	occlusion(&m);
+	accents(&m);
 	c->basis[MASONRY] = tangent_basis(a, &m);
 	c->mesh[MASONRY] = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 
@@ -725,6 +763,7 @@ static void *dot3_init(struct pm_app *a)
 	m.tile = 6;
 	pm_patch(&m, v3(-HALF_W - 1.3f, 0, 11), v3(2 * HALF_W + 2.6f, 0, 0), v3(0, 0, -25.6f));
 	occlusion(&m);
+	accents(&m);
 	c->basis[BRONZE] = tangent_basis(a, &m);
 	c->mesh[BRONZE] = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 
@@ -753,7 +792,7 @@ static void *dot3_init(struct pm_app *a)
 
 		pm_lathe(&m, dais, PM_COUNT(dais), 40, 6, 0.5f);
 		pm_end_chunk(&m);
-		for (int p = 0; p < 4; p++) {
+		for (int p = 0; p < NUM_PILLARS; p++) {
 			m.m = pm_trans(pillar_at[p][0], 0, pillar_at[p][1]);
 			pm_lathe(&m, pillar, PM_COUNT(pillar), 24, 2, 0.5f);
 			pm_end_chunk(&m);
@@ -761,6 +800,7 @@ static void *dot3_init(struct pm_app *a)
 		cel_mat4_identity(&m.m);
 	}
 	occlusion(&m);
+	accents(&m);
 	c->basis[GRANITE] = tangent_basis(a, &m);
 	c->mesh[GRANITE] = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 
@@ -793,46 +833,32 @@ static void *dot3_init(struct pm_app *a)
 	pm_mesh_free(&m);
 	pm_mesh_init(&m, 0, 1);
 	m.list = true;
-	for (int p = 0; p < 4; p++) {
-		const float r = PILLAR_R * 0.97f;
-
-		m.m = pm_trans(pillar_at[p][0], 0, pillar_at[p][1]);
-		hull(&m, (const float[][2]){ { r, -0.2f }, { r, 8.6f } }, 2, 16, 0, 8.7f);
-	}
-	caster_init(a, &c->pillars, &m);
+	hull(&m, (const float[][2]){ { PILLAR_R * 0.97f, -0.1f }, { PILLAR_R * 0.97f, SPRING + RISE + 0.1f } },
+	     2, 16, 0, SPRING + RISE + 0.15f);
+	caster_init(a, &c->pillar, &m);
 	pm_mesh_free(&m);
 
-	bake_material(a, c, MASONRY, masonry(a), 5.5f);
-	bake_material(a, c, BRONZE, bronze(a), 4.2f);
-	bake_material(a, c, MONOLITH, monolith(a, &runes), 3.6f);
-	bake_material(a, c, GRANITE, granite(a), 1.6f);
+	bake_material(a, c, MASONRY, masonry(a));
+	bake_material(a, c, BRONZE, bronze(a));
+	bake_material(a, c, MONOLITH, monolith(a, &runes));
+	bake_material(a, c, GRANITE, granite(a));
 	glow = pm_texture(a, runes, PM_TEX_DXT1);
 
-	err = cel_texture_create_attenuation_2d(a->dev, 128, &att2);
-	pm_keep_tex(a, att2, err);
-	err = cel_texture_create_attenuation_1d(a->dev, 128, &att1);
-	pm_keep_tex(a, att1, err);
-	c->falloff = pm_state(a, &(cel_state_desc){
-		.combiner = &cel_rc_atten_2d1d, .tex = { att2, att1 },
-		.sampler = { { .wrap_s = CEL_WRAP_CLAMP, .wrap_t = CEL_WRAP_CLAMP, .matrix = true },
-			     { .wrap_s = CEL_WRAP_CLAMP, .wrap_t = CEL_WRAP_CLAMP, .matrix = true } },
-		.depth = CEL_DEPTH_LEQUAL_NOWRITE, .cull = CEL_CULL_BACK, .stencil = unshadowed,
-		.color_write_disable = CEL_NO_RGB,
-	});
-	c->vol_back = volume_state(a, CEL_CULL_FRONT, NV_STENCIL_INCR_WRAP);
-	c->vol_front = volume_state(a, CEL_CULL_BACK, NV_STENCIL_DECR_WRAP);
+	c->vol_zpass = volume_state(a, NV_STENCIL_KEEP, NV_STENCIL_INVERT);
+	c->vol_zfail = volume_state(a, NV_STENCIL_INVERT, NV_STENCIL_KEEP);
 
 	c->runes = pm_state(a, &(cel_state_desc){
-		.tex = { glow }, .blend = CEL_BLEND_ADD, .depth = CEL_DEPTH_LEQUAL_NOWRITE,
+		.tex = { glow }, .sampler[0].min = PM_BILINEAR, .blend = CEL_BLEND_ADD,
+		.depth = CEL_DEPTH_LEQUAL_NOWRITE, PM_GLOW_TEST,
 		.cull = CEL_CULL_BACK,
 	});
 	c->s_orb = pm_state(a, &(cel_state_desc){ .depth = CEL_DEPTH_LEQUAL, .cull = CEL_CULL_BACK });
 	c->s_glow = pm_state(a, &(cel_state_desc){
-		.tex = { a->glow }, .blend = CEL_BLEND_ADD, .depth = CEL_DEPTH_LEQUAL_NOWRITE,
+		.tex = { a->glow }, .sampler[0].min = PM_BILINEAR, .blend = CEL_BLEND_ADD, .depth = CEL_DEPTH_LEQUAL_NOWRITE,
 		PM_GLOW_TEST,
 	});
 	c->s_star = pm_state(a, &(cel_state_desc){
-		.tex = { a->star }, .blend = CEL_BLEND_ADD, .depth = CEL_DEPTH_LEQUAL_NOWRITE,
+		.tex = { a->star }, .sampler[0].min = PM_BILINEAR, .blend = CEL_BLEND_ADD, .depth = CEL_DEPTH_LEQUAL_NOWRITE,
 		PM_GLOW_TEST,
 	});
 	return c;
@@ -864,40 +890,44 @@ static __m128 dot4(const __m128 v[3], const float m[3][4])
 			  _mm_mul_ps(v[2], _mm_load_ps(m[2])));
 }
 
-/* Four of a, b, c, d side by side to four abcd. */
-static inline void transpose_pi16(__m64 a, __m64 b, __m64 c, __m64 d, __m64 out[4])
+/* Four bytes b, g, r, a from floats 0..255, for each of four vertices. */
+static inline void pack4(__m128 r, __m128 g, __m128 b, __m128 a, __m64 *lo, __m64 *hi)
 {
-	const __m64 ab0 = _mm_unpacklo_pi16(a, b), ab2 = _mm_unpackhi_pi16(a, b);
-	const __m64 cd0 = _mm_unpacklo_pi16(c, d), cd2 = _mm_unpackhi_pi16(c, d);
+	const __m64 br = _mm_packs_pu16(_mm_cvtps_pi16(b), _mm_cvtps_pi16(r));	/* bbbb rrrr */
+	const __m64 ga = _mm_packs_pu16(_mm_cvtps_pi16(g), _mm_cvtps_pi16(a));
+	const __m64 bg = _mm_unpacklo_pi8(br, ga), ra = _mm_unpackhi_pi8(br, ga);
 
-	out[0] = _mm_unpacklo_pi32(ab0, cd0);
-	out[1] = _mm_unpackhi_pi32(ab0, cd0);
-	out[2] = _mm_unpacklo_pi32(ab2, cd2);
-	out[3] = _mm_unpackhi_pi32(ab2, cd2);
+	*lo = _mm_unpacklo_pi16(bg, ra);
+	*hi = _mm_unpackhi_pi16(bg, ra);
 }
 
 typedef __m64 m64_store __attribute__((aligned(4), may_alias));
 
 /*
- * Tangent-space light and half vectors of n vertices, four at a time. MMX packs
- * the results, so nothing in here may touch the x87 stack: keep it separate.
+ * Tangent-space light and half vectors of n vertices, four at a time. Returns
+ * whether any of them gets light. MMX packs the results, so nothing in here may
+ * touch the x87 stack: keep it separate.
  */
-static __attribute__((noinline)) void light_vectors(struct light_vtx *v, const struct basis4 *b, uint32_t n,
-						    vec3 light, vec3 eye, const struct point *l)
+static __attribute__((noinline)) bool light_vectors(struct light_vtx *v, const struct basis4 *b, uint32_t n,
+						    vec3 light, vec3 eye, float radius)
 {
 	const __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1), tiny = _mm_set1_ps(1e-6f);
-	const __m128 ls = _mm_set1_ps(L_SCALE), hs = _mm_set1_ps(H_SCALE);
-	const __m128 inv_r2 = _mm_set1_ps(1 / (l->radius * l->radius));
+	const __m128 half = _mm_set1_ps(127.5f), full = _mm_set1_ps(255), inv_r2 = _mm_set1_ps(1 / (radius * radius));
 	const __m128 lp[3] = { _mm_set1_ps(light.x), _mm_set1_ps(light.y), _mm_set1_ps(light.z) };
 	const __m128 ep[3] = { _mm_set1_ps(eye.x), _mm_set1_ps(eye.y), _mm_set1_ps(eye.z) };
-	const __m128 rgb[3] = { _mm_set1_ps(l->color.x * 0.9f * 255), _mm_set1_ps(l->color.y * 0.9f * 255),
-				_mm_set1_ps(l->color.z * 0.9f * 255) };
-	const __m64 none = _mm_setzero_si64(), opaque = _mm_set1_pi16(255);
+	const __m128 terminator = _mm_set1_ps(8);
+	__m128 any = zero;
 
 	for (; n; n -= 4, b++, v += 4) {
 		__m128 d[3], e[3], d2, e2, f, lt, lb, ln, ht, hb, hn;
-		__m64 lo[4], ho[4], co[4];
+		__m64 l0, l1, h0, h1;
 
+		_mm_prefetch((const char *)(b + 2), _MM_HINT_NTA);
+		_mm_prefetch((const char *)(b + 2) + 32, _MM_HINT_NTA);
+		_mm_prefetch((const char *)(b + 2) + 64, _MM_HINT_NTA);
+		_mm_prefetch((const char *)(b + 2) + 96, _MM_HINT_NTA);
+		_mm_prefetch((const char *)(b + 2) + 128, _MM_HINT_NTA);
+		_mm_prefetch((const char *)(b + 2) + 160, _MM_HINT_NTA);
 		for (int i = 0; i < 3; i++) {
 			const __m128 p = _mm_load_ps(b->p[i]);
 
@@ -906,31 +936,33 @@ static __attribute__((noinline)) void light_vectors(struct light_vtx *v, const s
 		}
 		d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d[0], d[0]), _mm_mul_ps(d[1], d[1])), _mm_mul_ps(d[2], d[2]));
 		e2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e[0], e[0]), _mm_mul_ps(e[1], e[1])), _mm_mul_ps(e[2], e[2]));
-		lt = dot4(d, b->t);
-		lb = dot4(d, b->b);
-		ln = dot4(d, b->n);
-		/* gloss fades with distance and is off on surfaces facing away */
 		f = _mm_max_ps(_mm_sub_ps(one, _mm_mul_ps(d2, inv_r2)), zero);
-		f = _mm_and_ps(f, _mm_cmpgt_ps(ln, zero));
 		d2 = pm_rsqrt4(_mm_add_ps(d2, tiny));
 		e2 = pm_rsqrt4(_mm_add_ps(e2, tiny));
-		ht = _mm_add_ps(_mm_mul_ps(lt, d2), _mm_mul_ps(dot4(e, b->t), e2));
-		hb = _mm_add_ps(_mm_mul_ps(lb, d2), _mm_mul_ps(dot4(e, b->b), e2));
-		hn = _mm_add_ps(_mm_mul_ps(ln, d2), _mm_mul_ps(dot4(e, b->n), e2));
+		lt = _mm_mul_ps(dot4(d, b->t), d2);
+		lb = _mm_mul_ps(dot4(d, b->b), d2);
+		ln = _mm_mul_ps(dot4(d, b->n), d2);
+		/* surfaces that face away are dark, whatever their relief says */
+		f = _mm_mul_ps(f, _mm_min_ps(_mm_max_ps(_mm_mul_ps(ln, terminator), zero), one));
+		any = _mm_or_ps(any, _mm_cmpgt_ps(f, zero));
 
-		transpose_pi16(_mm_cvtps_pi16(_mm_mul_ps(lt, ls)), _mm_cvtps_pi16(_mm_mul_ps(lb, ls)),
-			       _mm_cvtps_pi16(_mm_mul_ps(ln, ls)), none, lo);
-		transpose_pi16(_mm_cvtps_pi16(_mm_mul_ps(ht, hs)), _mm_cvtps_pi16(_mm_mul_ps(hb, hs)),
-			       _mm_cvtps_pi16(_mm_mul_ps(hn, hs)), none, ho);
-		transpose_pi16(_mm_cvtps_pi16(_mm_mul_ps(f, rgb[2])), _mm_cvtps_pi16(_mm_mul_ps(f, rgb[1])),
-			       _mm_cvtps_pi16(_mm_mul_ps(f, rgb[0])), opaque, co);
-		for (int i = 0; i < 4; i++) {
-			*(m64_store *)v[i].l = lo[i];
-			*(m64_store *)v[i].h = ho[i];
-			v[i].c = (uint32_t)_mm_cvtsi64_si32(_mm_packs_pu16(co[i], none));
-		}
+		ht = _mm_add_ps(lt, _mm_mul_ps(dot4(e, b->t), e2));
+		hb = _mm_add_ps(lb, _mm_mul_ps(dot4(e, b->b), e2));
+		hn = _mm_add_ps(ln, _mm_mul_ps(dot4(e, b->n), e2));
+		e2 = pm_rsqrt4(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(ht, ht), _mm_mul_ps(hb, hb)),
+						     _mm_mul_ps(hn, hn)), tiny));
+		e2 = _mm_mul_ps(e2, half);
+		pack4(_mm_add_ps(_mm_mul_ps(lt, half), half), _mm_add_ps(_mm_mul_ps(lb, half), half),
+		      _mm_add_ps(_mm_mul_ps(ln, half), half), _mm_mul_ps(f, full), &l0, &l1);
+		pack4(_mm_add_ps(_mm_mul_ps(ht, e2), half), _mm_add_ps(_mm_mul_ps(hb, e2), half),
+		      _mm_add_ps(_mm_mul_ps(hn, e2), half), full, &h0, &h1);
+		*(m64_store *)&v[0] = _mm_unpacklo_pi32(l0, h0);
+		*(m64_store *)&v[1] = _mm_unpackhi_pi32(l0, h0);
+		*(m64_store *)&v[2] = _mm_unpacklo_pi32(l1, h1);
+		*(m64_store *)&v[3] = _mm_unpackhi_pi32(l1, h1);
 	}
 	_mm_empty();
+	return _mm_movemask_ps(any) != 0;
 }
 
 /* Does the light's sphere touch the box? */
@@ -943,28 +975,42 @@ static bool in_reach(const struct pm_chunk *c, vec3 light, float radius)
 	return vdot(d, d) < radius * radius;
 }
 
-/* Cull the chunks of mesh k against light i and get its vectors for the rest on the way. */
-static void stream_light(struct pm_app *a, struct chamber *c, int i, int k, vec3 light, vec3 eye,
-			 const struct point *l)
+/*
+ * Vectors of mesh k for all lights, chunk by chunk so that its frames are fetched
+ * once. Chunks that a light does not reach drop out on the way. light and eye are
+ * in object space.
+ */
+static void stream_lights(struct pm_app *a, struct chamber *c, int k, const vec3 light[NUM_LIGHTS], vec3 eye,
+			  const struct point *l)
 {
 	const struct pm_gmesh *g = &c->mesh[k];
-	const uint32_t to = c->off[i][k] + (a->frame & 1) * c->light_half;
-	uint8_t *lit = c->lit[i][k];
+	const uint32_t size = sizeof(struct light_vtx);
+	struct light_vtx *v[NUM_LIGHTS];
+	uint32_t from[NUM_LIGHTS];
 
-	for (uint32_t n = 0; n < g->nc; n++)
-		lit[n] = c->seen[k][n] && in_reach(&g->chunk[n], light, l->radius);
+	for (int i = 0; i < NUM_LIGHTS; i++)
+		v[i] = pm_stream(a, g->nv * size, &from[i]);
 	for (uint32_t n = 0; n < g->nc; n++) {
-		const uint32_t first = g->chunk[n].v0;
-		uint32_t count = 0, off;
+		const struct pm_chunk *u = &g->chunk[n];
 
-		if (!lit[n])
-			continue;
-		for (; n < g->nc && lit[n]; n++)	/* neighbours are contiguous */
-			count += g->chunk[n].nv;
-		light_vectors(pm_stream(a, count * sizeof(struct light_vtx), &off), &c->basis[k][first / 4],
-			      count, light, eye, l);
-		pm_copy(a, c->light_vb, to + first * sizeof(struct light_vtx), off,
-			count * sizeof(struct light_vtx));
+		for (int i = 0; i < NUM_LIGHTS; i++)
+			c->lit[i][k][n] = c->seen[k][n] && in_reach(u, light[i], l[i].radius) &&
+					  light_vectors(&v[i][u->v0], &c->basis[k][u->v0 / 4], u->nv,
+							light[i], eye, l[i].radius);
+	}
+	for (int i = 0; i < NUM_LIGHTS; i++) {
+		const uint32_t to = c->off[i][k] + (a->frame & 1) * c->light_half;
+		const uint8_t *lit = c->lit[i][k];
+
+		for (uint32_t n = 0; n < g->nc; n++) {
+			const uint32_t first = g->chunk[n].v0 * size;
+			uint32_t bytes = 0;
+
+			for (; n < g->nc && lit[n]; n++)	/* neighbours are contiguous */
+				bytes += g->chunk[n].nv * size;
+			if (bytes)
+				pm_copy(a, c->light_vb, to + first, from[i] + first, bytes);
+		}
 	}
 }
 
@@ -1012,47 +1058,159 @@ static float relic_height(const cel_mat4 *spin, vec3 l)
 	return fmaxf(s, 0.1f);
 }
 
-static void draw_volume(struct pm_app *a, struct chamber *c, struct caster *k, const cel_mat4 *mv,
-			vec3 light)
+/* What a caster looks like from above, relative to a light. */
+struct plan {
+	vec3 at;
+	float radius;
+	float dist, dir, width;		/* to its axis; angles, width to either side */
+	uint32_t bit;
+};
+
+static struct plan plan_of(vec3 l, vec3 at, float radius)
 {
+	const float dx = at.x - l.x, dz = at.z - l.z, dist = sqrtf(dx * dx + dz * dz);
+
+	return (struct plan){ .at = at, .radius = radius, .dist = dist, .dir = atan2f(dz, dx),
+			      .width = asinf(fminf(radius / fmaxf(dist, 1e-3f), 1)) };
+}
+
+static float angle_between(float a, float b)
+{
+	const float d = fmodf(fabsf(a - b), PM_TAU);
+
+	return d > PM_PI ? PM_TAU - d : d;
+}
+
+/* Is p, or anything within `margin` of it, in the shadow or the caster? */
+static bool plan_covers(const struct plan *k, vec3 l, vec3 p, float margin)
+{
+	const float dx = p.x - l.x, dz = p.z - l.z, dist = sqrtf(dx * dx + dz * dz);
+
+	return dist + margin > k->dist - k->radius &&
+	       (dist <= margin || angle_between(atan2f(dz, dx), k->dir) < k->width + asinf(fminf(margin / dist, 1)));
+}
+
+/* Horizontal distance from the light to where the shadow has left the chamber for good. */
+static float plan_exit(const struct plan *k, vec3 l)
+{
+	float far = 0;
+
+	for (int i = -2; i <= 2; i++) {
+		const float a = k->dir + k->width * (float)i / 2, cs = cosf(a), sn = sinf(a);
+		const float kx = ((cs < 0 ? -HALF_W - 1.4f : HALF_W + 1.4f) - l.x) / (fabsf(cs) < 1e-3f ? 1e-3f : cs);
+		const float kz = ((sn < 0 ? Z_BACK - 1.7f : Z_BACK + BAY * NUM_BAYS + 0.1f) - l.z) /
+				 (fabsf(sn) < 1e-3f ? 1e-3f : sn);
+
+		far = fmaxf(far, fminf(fabsf(kx), fabsf(kz)));
+	}
+	return far * 1.1f;	/* room corners between the five directions */
+}
+
+/*
+ * One volume into one stencil bit. An upright caster reaches from the floor to the
+ * vault, and so does its shadow, wherever the light: extruded sideways only, it is
+ * two walls in the chamber and nothing outside.
+ */
+static void draw_volume(struct pm_app *a, struct chamber *c, struct caster *k, const struct plan *p,
+			const cel_mat4 *mv, vec3 world_light, vec3 light, float reach, bool upright, uint8_t bit)
+{
+	const bool inside = plan_covers(p, world_light, a->eye, 0.35f);
+	const float exit = plan_exit(p, world_light), far = fminf(exit, reach);
 	const float l[3] = { light.x, light.y, light.z };
-	uint32_t verts, n = caster_volume(k, light, &verts);
-	cel_mat4 far;
+	const uint32_t invert = NV_STENCIL_INVERT, keep = NV_STENCIL_KEEP;
+	const cel_stencil st = volume_stencil(inside ? invert : keep, inside ? keep : invert, bit);
+	uint32_t verts, n = caster_volume(k, light, inside, inside || far < exit, &verts);
+	cel_mat4 extrude;
 
 	/* Finite: w stays 1, which real NV11 silicon needs. */
-	cel_mat4_shadow_extrude(&far, l, 40);
-	far = pm_mul(*mv, far);
+	cel_mat4_shadow_extrude(&extrude, l, far / fmaxf(p->dist - p->radius, 0.05f));
+	if (upright) {
+		extrude.m[5] = 1;
+		extrude.m[7] = 0;
+	}
+	extrude = pm_mul(*mv, extrude);
 	cel_matrix(a->cb, CEL_MAT_MV0, mv);
-	cel_matrix(a->cb, CEL_MAT_MV1, &far);
+	cel_matrix(a->cb, CEL_MAT_MV1, &extrude);
 	pm_attrs_off(a);
 	pm_attr(a, CEL_ATTR_POS, k->vb, 0, 16, CEL_F32x3);
 	pm_attr(a, CEL_ATTR_WEIGHT, k->vb, 12, 16, CEL_F32x1);
-	for (int i = 0; i < 2; i++) {
-		pm_bind(a, i ? c->vol_front : c->vol_back);
-		cel_draw_idx16(a->cb, CEL_TRIS, k->idx, n);
-		pm_count_draw(a, n / 3, verts, n);
+	pm_bind(a, inside ? c->vol_zfail : c->vol_zpass);
+	cel_set_stencil(a->cb, &st);
+	cel_draw_idx16(a->cb, CEL_TRIS, k->idx, n);
+	pm_count_draw(a, n / 3, verts, n);
+}
+
+/*
+ * The volumes of all lights. Two of the same light can only meet if their casters
+ * overlap in its eyes, so each takes the lowest bit that none it overlaps has.
+ * mask[i] receives the bits of light i.
+ */
+static void draw_shadows(struct pm_app *a, struct chamber *c, const struct point *l, const cel_mat4 *spin,
+			 const cel_mat4 *unspin, const cel_mat4 *stone_mv, uint8_t mask[NUM_LIGHTS])
+{
+	uint32_t shift = 0;
+
+	for (int i = 0; i < NUM_LIGHTS; i++) {
+		struct plan p[NUM_PILLARS + 1];
+		uint32_t used = 0;
+
+		light_scissor(a, &l[i]);
+		for (uint32_t k = 0; k <= NUM_PILLARS; k++) {
+			p[k] = k ? plan_of(l[i].pos, v3(pillar_at[k - 1][0], 0, pillar_at[k - 1][1]), PILLAR_R) :
+				   plan_of(l[i].pos, v3(0, 0, 0), OB_R0 * 1.4143f);
+			for (uint32_t taken = 0, n = 0; n <= k; n++) {
+				if (n < k && angle_between(p[n].dir, p[k].dir) < p[n].width + p[k].width + 0.01f)
+					taken |= 1u << p[n].bit;
+				while (taken >> p[k].bit & 1)
+					p[k].bit++;
+			}
+			if (p[k].dist - p[k].radius > l[i].radius)
+				continue;	/* in the dark anyway */
+			if (shift + p[k].bit > 7)
+				continue;	/* the lights never ask for more than five */
+			used |= 1u << p[k].bit;
+			if (k) {
+				const cel_mat4 mv = pm_mul(a->view, pm_trans(p[k].at.x, 0, p[k].at.z));
+				const vec3 from = v3(l[i].pos.x - p[k].at.x, 4, l[i].pos.z - p[k].at.z);
+
+				draw_volume(a, c, &c->pillar, &p[k], &mv, l[i].pos, from, l[i].radius, true,
+					    (uint8_t)(1u << (shift + p[k].bit)));
+			} else {
+				const float h = relic_height(spin, l[i].pos);
+				const cel_mat4 squash = pm_mul(pm_trans(0, OB_Y0 * (1 - h), 0), pm_scale(1, h, 1));
+				const cel_mat4 mv = pm_mul(*stone_mv, squash);
+				vec3 from = pm_point(unspin, l[i].pos);
+
+				from.y = (from.y - OB_Y0 * (1 - h)) / h;
+				draw_volume(a, c, &c->stone, &p[k], &mv, l[i].pos, from, l[i].radius, false,
+					    (uint8_t)(1u << (shift + p[k].bit)));
+			}
+		}
+		mask[i] = (uint8_t)(used << shift);
+		while (used) {
+			used >>= 1;
+			shift++;
+		}
 	}
 }
 
 static void dot3_frame(struct pm_app *a, void *priv)
 {
-	static const char *const pass_name[NUM_LIGHTS][5] = {
-		{ "amber: shadow volumes", "amber: falloff", "amber: N.L", "amber: albedo", "amber: gloss" },
-		{ "cyan: shadow volumes", "cyan: falloff", "cyan: N.L", "cyan: albedo", "cyan: gloss" },
-		{ "crimson: shadow volumes", "crimson: falloff", "crimson: N.L", "crimson: albedo",
-		  "crimson: gloss" },
-	};
+	static const char *const pass_name[NUM_LIGHTS] = { "amber light", "cyan light", "crimson light" };
+	/* near things first: what they hide is not written */
+	static const enum material order[NUM_MAT] = { GRANITE, MONOLITH, BRONZE, MASONRY };
 	struct chamber *c = priv;
 	const float t = a->t;
 	const cel_mat4 spin = pm_rot(0.62f + t * 0.16f, 0, 1, 0);
 	const cel_mat4 unspin = pm_rot(-0.62f - t * 0.16f, 0, 1, 0);
 	cel_mat4 model[NUM_MAT], mv[NUM_MAT];
 	struct point l[NUM_LIGHTS];
+	uint8_t mask[NUM_LIGHTS] = { 0 };
+	const bool shadows = a->bpp == 32;	/* they take a stencil buffer */
 	cel_mat4 vp;
-	cel_light accent[4];
+	cel_light live[4];
 
 	pm_camera(a, v3(1.7f + 0.4f * sinf(t * 0.3f), 2.15f, 9.9f), v3(-0.45f, 3.05f, -1), 0, 60, 0.15f, 0);
-	a->weighting = true;
 	lights_at(t, l);
 	for (int i = 0; i < NUM_MAT; i++) {
 		if (i == MONOLITH)
@@ -1065,89 +1223,61 @@ static void dot3_frame(struct pm_app *a, void *priv)
 			c->seen[i][k] = pm_box_visible(&vp, c->mesh[i].chunk[k].mid, c->mesh[i].chunk[k].half);
 	}
 
-	pm_pass(a, "ambient + 4 T&L accents", PM_CW | PM_ZR | PM_ZW, 4.5f);
-	/* The copies go first: they are long done when the first light needs them. */
-	for (int i = 0; i < NUM_LIGHTS; i++)
-		for (int k = 0; k < NUM_MAT; k++)
-			stream_light(a, c, i, k, k == MONOLITH ? pm_point(&unspin, l[i].pos) : l[i].pos,
-				     k == MONOLITH ? pm_point(&unspin, a->eye) : a->eye, &l[i]);
+	pm_pass(a, "ambient, 4 accents", PM_CW | PM_ZR | PM_ZW, 0.7f);
 	pm_clear(a, CEL_CLEAR_ALL, 0xff000000);
-	accent[0] = pm_dir_light(&a->view, v3(0.2f, -1, -0.5f), v3(0.10f, 0.13f, 0.24f));
-	accent[1] = pm_point_light(&a->view, v3(-6.6f, 1.2f, 2), v3(0.8f, 0.36f, 0.10f), 4);
-	accent[2] = pm_point_light(&a->view, v3(6.6f, 1.2f, -4), v3(0.75f, 0.36f, 0.12f), 4);
-	accent[3] = pm_point_light(&a->view, v3(-6.6f, 1.2f, -4), v3(0.45f, 0.2f, 0.75f), 4);
-	pm_lights(a, 4, accent);
-	cel_scene_ambient(a->cb, 0.15f, 0.12f, 0.17f);
-	for (int k = 0; k < NUM_MAT; k++) {
+	for (uint32_t i = 0; i < PM_COUNT(accent); i++)
+		live[i] = accent[i].sun ? pm_dir_light(&a->view, accent[i].at, accent[i].color) :
+					  pm_point_light(&a->view, accent[i].at, accent[i].color, accent[i].reach);
+	pm_lights(a, PM_COUNT(accent), live);
+	cel_scene_ambient(a->cb, ambient.x, ambient.y, ambient.z);
+	for (int n = 0; n < NUM_MAT; n++) {
+		const enum material k = order[n];
+
 		cel_matrix(a->cb, CEL_MAT_MV0, &mv[k]);
 		pm_bind(a, c->ambient[k]);
-		pm_bind_mesh(a, &c->mesh[k], PM_LIT | PM_COLOR | PM_UV1);
+		pm_bind_mesh(a, &c->mesh[k], k == MONOLITH ? PM_LIT | PM_COLOR : PM_UV0 | PM_COLOR);
 		pm_draw_visible(a, &c->mesh[k], c->seen[k]);
 	}
-	a->active_lights = 4 + NUM_LIGHTS;
+	a->active_lights = PM_COUNT(accent) + NUM_LIGHTS;
+
+	if (shadows) {
+		a->weighting = true;
+		pm_pass(a, "shadow volumes, 3 lights", PM_ZR | PM_ZW, 0);	/* the GPU starts on the ambient light */
+		draw_shadows(a, c, l, &spin, &unspin, &mv[MONOLITH], mask);
+		a->weighting = false;
+	}
 
 	for (int i = 0; i < NUM_LIGHTS; i++) {
-		pm_pass(a, pass_name[i][0], PM_ZR | PM_ZW, 0);
-		light_scissor(a, &l[i]);
-		if (i)	/* the first light finds it clear */
-			pm_clear(a, CEL_CLEAR_STENCIL, 0);
-		draw_volume(a, c, &c->pillars, &a->view, l[i].pos);
-		{
-			const float h = relic_height(&spin, l[i].pos);
-			const cel_mat4 squash = pm_mul(pm_trans(0, OB_Y0 * (1 - h), 0), pm_scale(1, h, 1));
-			const cel_mat4 m = pm_mul(mv[MONOLITH], squash);
-			vec3 at = pm_point(&unspin, l[i].pos);
+		cel_stencil st = unshadowed;
 
-			at.y = (at.y - OB_Y0 * (1 - h)) / h;
-			draw_volume(a, c, &c->stone, &m, at);
+		pm_pass(a, pass_name[i], PM_CW | PM_CR | PM_ZR, 4.7f);
+		for (int k = 0; !i && k < NUM_MAT; k++) {
+			vec3 at[NUM_LIGHTS];
+
+			for (int n = 0; n < NUM_LIGHTS; n++)
+				at[n] = k == MONOLITH ? pm_point(&unspin, l[n].pos) : l[n].pos;
+			stream_lights(a, c, k, at, k == MONOLITH ? pm_point(&unspin, a->eye) : a->eye, l);
 		}
-
-		pm_pass(a, pass_name[i][1], PM_CW | PM_ZR, 2);
 		light_scissor(a, &l[i]);
-		pm_bind(a, c->falloff);
-		for (int k = 0; k < NUM_MAT; k++) {
-			const float p[3] = { l[i].pos.x, l[i].pos.y, l[i].pos.z };
-			cel_mat4 xy, z;
-
-			cel_mat4_attenuation_xy(&xy, p, l[i].radius);
-			cel_mat4_attenuation_z(&z, p, l[i].radius);
-			xy = pm_mul(xy, model[k]);
-			z = pm_mul(z, model[k]);
-			cel_matrix(a->cb, CEL_MAT_TEX0, &xy);
-			cel_matrix(a->cb, CEL_MAT_TEX1, &z);
-			cel_matrix(a->cb, CEL_MAT_MV0, &mv[k]);
-			pm_bind_mesh(a, &c->mesh[k], PM_POS0 | PM_POS1);
-			pm_draw_visible(a, &c->mesh[k], c->lit[i][k]);
-		}
-
-		for (int stage = 2; stage < 5; stage++) {
-			const struct pm_state **st = stage == 2 ? c->diffuse : stage == 3 ? c->color : c->gloss;
+		st.read_mask = mask[i];
+		for (int n = 0; n < NUM_MAT; n++) {
+			const enum material k = order[n];
+			const uint32_t off = c->off[i][k] + (a->frame & 1) * c->light_half;
 			const uint32_t stride = sizeof(struct light_vtx);
 
-			pm_pass(a, pass_name[i][stage], PM_CW | PM_CR | PM_ZR, stage == 3 ? 0.7f : 8);
-			light_scissor(a, &l[i]);
-			for (int k = 0; k < NUM_MAT; k++) {
-				cel_matrix(a->cb, CEL_MAT_MV0, &mv[k]);
-				pm_bind(a, st[k]);
-				cel_set_combiner_colors(a->cb, argb(l[i].color, 1), 0);
-				pm_bind_mesh(a, &c->mesh[k], PM_UV0);
-				if (stage != 3) {
-					uint32_t off = c->off[i][k] + (a->frame & 1) * c->light_half;
-
-					pm_attr(a, CEL_ATTR_TEX1, c->light_vb,
-						off + (stage == 2 ? offsetof(struct light_vtx, l) :
-								    offsetof(struct light_vtx, h)),
-						stride, CEL_S16x3);
-					if (stage == 4)
-						pm_attr(a, CEL_ATTR_COLOR, c->light_vb,
-							off + offsetof(struct light_vtx, c), stride, CEL_ARGB8);
-				}
-				pm_draw_visible(a, &c->mesh[k], c->lit[i][k]);
-			}
+			cel_matrix(a->cb, CEL_MAT_MV0, &mv[k]);
+			pm_bind(a, c->light[k]);
+			if (shadows)
+				cel_set_stencil(a->cb, &st);
+			cel_set_combiner_colors(a->cb, argb(l[i].color, 1), argb(vmul(l[i].color, c->shine[k]), 1));
+			pm_bind_mesh(a, &c->mesh[k], PM_UV0 | PM_UV1);
+			pm_attr(a, CEL_ATTR_COLOR, c->light_vb, off + offsetof(struct light_vtx, l), stride, CEL_ARGB8);
+			pm_attr(a, CEL_ATTR_COLOR2, c->light_vb, off + offsetof(struct light_vtx, h), stride, CEL_ARGB8);
+			pm_draw_visible(a, &c->mesh[k], c->lit[i][k]);
 		}
 	}
 
-	pm_pass(a, "runes, orbs, glows", PM_CW | PM_CR | PM_ZR, 3);
+	pm_pass(a, "runes, orbs, glows", PM_CW | PM_CR | PM_ZR, 1);
 	{
 		float p = 0.82f + 0.18f * sinf(t * 1.8f);
 
@@ -1198,7 +1328,8 @@ static void dot3_frame(struct pm_app *a, void *priv)
 const struct pm_scene pm_scene_dot3 = {
 	.title = "DOT3 RELIC CHAMBER",
 	.file = "scene2_dot3_chamber",
-	.tech = "PER-PIXEL DOT3 + 2D/1D FALLOFF + STENCIL SHADOW VOLUMES",
+	.tech = "SINGLE-PASS DOT3 DIFFUSE + GLOSS, STENCIL SHADOW VOLUMES",
+	.tech16 = "SINGLE-PASS DOT3 DIFFUSE + GLOSS, NO STENCIL, NO SHADOWS",
 	.hero_time = 0.4f,
 	.init = dot3_init,
 	.frame = dot3_frame,

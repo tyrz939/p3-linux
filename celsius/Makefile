@@ -6,6 +6,7 @@
 #   make test         ... and run the tests
 #   make CROSS=1      the same for the Pentium III, in build/p3
 #   make CROSS=1 test ... run under qemu-i386 (CPU without SSE2)
+#   make bench-hw    build the hardware microbenchmarks, check their streams
 #   make CROSS=1 audit    check that no SSE2 instruction got in; part of "all"
 #
 # The cross compiler lives in Buildroot's host directory and expects to run in
@@ -38,13 +39,15 @@ FLAGS	:= -std=gnu11 $(ARCH) -fno-math-errno -fno-trapping-math -ffp-contract=off
 	   -I$(ROOT)/include -I$(ROOT)/src -MMD -MP $(CFLAGS)
 
 SRC	:= $(wildcard src/*.c)
-TEST	:= $(wildcard tests/*.c)
+TEST	:= $(filter-out tests/bench_hw.c,$(wildcard tests/*.c))
 OBJ	:= $(SRC:%.c=$(OUT)/%.o)
 TESTOBJ	:= $(TEST:%.c=$(OUT)/%.o)
+BENCHOBJ := $(OUT)/tests/bench_hw.o
 LIB	:= $(OUT)/libcelsius.a
 BIN	:= $(OUT)/test_celsius
+BENCH	:= $(OUT)/bench_hw
 
-GOALS	:= all lib test bench audit
+GOALS	:= all lib test bench bench-hw audit
 .PHONY: $(GOALS) clean
 .DEFAULT_GOAL := all
 
@@ -61,9 +64,11 @@ all lib audit:
 	$(DOCKER) make CROSS=1 $@
 test bench: all
 	$(RUN) $(BIN) $(if $(filter bench,$@),--bench)
+bench-hw: all
+	$(RUN) $(BENCH) --check
 else
 # ---------------------------------------------------------- real build
-all: lib $(BIN) $(if $(CROSS),audit)
+all: lib $(BIN) $(BENCH) $(if $(CROSS),audit)
 lib: $(LIB)
 
 $(LIB): $(OBJ)
@@ -73,6 +78,9 @@ $(LIB): $(OBJ)
 $(BIN): $(TESTOBJ) $(LIB)
 	$(CC) $(LDFLAGS) -o $@ $^ -lm
 
+$(BENCH): $(BENCHOBJ) $(LIB)
+	$(CC) $(LDFLAGS) -o $@ $^ -lm
+
 $(OUT)/%.o: %.c Makefile
 	@mkdir -p $(@D)
 	$(CC) $(FLAGS) -c -o $@ $<
@@ -80,11 +88,14 @@ $(OUT)/%.o: %.c Makefile
 test bench: $(BIN)
 	$(RUN) $(BIN) $(if $(filter bench,$@),--bench)
 
-audit: $(LIB) $(BIN)
+bench-hw: $(BENCH)
+	$(RUN) $(BENCH) --check
+
+audit: $(LIB) $(BIN) $(BENCH)
 	OBJDUMP=$(PREFIX)objdump tests/audit-sse2.sh $^
 endif
 
 clean:
 	rm -rf build
 
--include $(OBJ:.o=.d) $(TESTOBJ:.o=.d)
+-include $(OBJ:.o=.d) $(TESTOBJ:.o=.d) $(BENCHOBJ:.o=.d)

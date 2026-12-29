@@ -9,7 +9,8 @@ nv11drm-y := nv11drm_drv.o \
 	     nv11drm_gart.o \
 	     nv11drm_gem.o \
 	     nv11drm_fifo.o \
-	     nv11drm_gr.o
+	     nv11drm_gr.o \
+	     nv11drm_disp.o
 
 ccflags-y := -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-sign-compare
 

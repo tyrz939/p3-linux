@@ -2,16 +2,17 @@
 /*
  * Scene 1: Celsius Water Temple.
  *
- *   1  the water plane goes into the stencil buffer
- *   2  sky, temple, crystal and fire are drawn mirrored at y = 0, where the
- *      stencil says water; lights are mirrored with them
- *   3  the 2D engine copies the part with water in it to a RECT texture
- *   4  the real scene, with two scrolling caustic maps multiplied in the
+ *   1  sky, temple, crystal and fire are drawn mirrored at y = 0 into a RECT
+ *      texture, only the part the water will show; lights are mirrored with them
+ *   2  the real scene, with two scrolling caustic maps multiplied in the
  *      combiners over the submerged floor
- *   5  a displaced water mesh samples the copied reflection with projective
+ *   3  a displaced water mesh samples the reflection with projective
  *      coordinates bent by the wave slopes; combiners add ripples to the
  *      Fresnel term and a sharpened DOT3 glint, alpha lets the floor through
- *   6  fire, glows and light beams, additive
+ *   4  fire, glows and light beams, additive
+ *
+ * What never changes about the light is in the vertex colours. The hardware adds
+ * the nearest of the flickering fires, and lights metal and crystal as they turn.
  */
 #include <string.h>
 
@@ -20,6 +21,8 @@
 #define GRID_X	56
 #define GRID_Z	100
 #define NUM_FIRES 4
+#define REFL_X	2
+#define REFL_Y	2
 #define FLAMES	18
 #define MOTES	60
 #define NUM_WAVES 4
@@ -40,12 +43,19 @@ enum world_state {	/* baked twice: as is, and for the mirrored pass */
 	S_FLARE, NUM_WORLD_STATES,
 };
 
+/* A mesh whose light is in its vertex colours, except for one fire per chunk. */
+struct prelit {
+	struct pm_gmesh g;
+	uint8_t *fire;		/* of every chunk, NUM_FIRES = none is close */
+};
+
 struct water {
-	struct pm_gmesh sky, ridges, stars, marble, stone, floor, crystal, ring, bronze, mask;
+	struct pm_gmesh sky, ridges, stars, floor, crystal, ring, bronze, mask;
+	struct prelit marble[2], stone[2];	/* [1]: coarser, for the mirror */
 	struct pm_gmesh grid;	/* indices and tiles only */
 	cel_target *refl_rt;
 	const struct pm_state *st[NUM_WORLD_STATES][2];
-	const struct pm_state *mark, *s_floor, *s_caustic, *s_water;
+	const struct pm_state *s_floor, *s_caustic, *s_water;
 	_Alignas(16) float gx[COLS];
 	float gz[GRID_Z + 1], calm[GRID_Z + 1];
 	/* sine and cosine of the x and z part of every wave's phase */
@@ -60,6 +70,19 @@ static const vec3 fire_pos[NUM_FIRES] = {
 	{ -4.75f, 2.02f, 4.2f }, { 4.75f, 2.02f, 4.2f }, { -4.75f, 2.02f, -4 }, { 4.75f, 2.02f, -4 },
 };
 static const vec3 crystal_pos = { 0, 4.0f, -9 };
+/* What shines without moving or flickering. */
+static const struct {
+	vec3 shines, color;
+} far_light[3] = {
+	{ { 0.45f, -0.75f, -0.75f }, { 0.20f, 0.25f, 0.46f } },	/* moonlit sky */
+	{ { -0.12f, -0.22f, 1 }, { 1.05f, 0.46f, 0.20f } },	/* afterglow */
+	{ { 0.1f, 1, 0.45f }, { 0.22f, 0.11f, 0.15f } },	/* off the lake */
+};
+static const vec3 ambient_light = { 0.17f, 0.13f, 0.25f }, crystal_light = { 0.25f, 1.05f, 1.25f };
+static const vec3 fire_light = { 1.35f, 0.62f, 0.20f };
+#define CRYSTAL_REACH	6.5f
+#define FIRE_REACH	6
+#define FIRE_MEAN	0.93f	/* of flicker() */
 static const float col_z[5] = { 6, 2, -2, -6, -10 };
 
 #define COL_X		5.9f
@@ -147,7 +170,7 @@ static cel_texture *sky_texture(struct pm_app *a)
 
 static struct pm_gmesh sky_mesh(struct pm_app *a)
 {
-	const int nu = 40, nv = 24;
+	const int nu = 24, nv = 16;
 	struct pm_mesh m;
 
 	pm_mesh_init(&m, 0, 1);
@@ -180,7 +203,7 @@ static struct pm_gmesh ridge_mesh(struct pm_app *a)
 
 	pm_mesh_init(&m, 0, 1);
 	for (int l = 0; l < 3; l++) {
-		const int n = 260;
+		const int n = 180;
 		uint32_t base = m.nv;
 
 		for (int i = 0; i <= n; i++) {
@@ -322,9 +345,9 @@ static cel_texture *caustic_texture(struct pm_app *a)
 		float f2, f1 = pm_worley(wx, wy, 5, 60, &f2);
 		float v = expf(-(f2 - f1) * 7.5f) * 0.95f + 0.16f;
 
-		img.px[i] = argb(v3(v, v, v), 1);
+		img.px[i] = argb(v3(v, v, v), v);
 	}
-	return pm_texture(a, img, PM_TEX_OPAQUE);
+	return pm_texture(a, img, PM_TEX_GREY);
 }
 
 static cel_texture *ripple_texture(struct pm_app *a)
@@ -353,7 +376,7 @@ static cel_texture *ripple_texture(struct pm_app *a)
 
 	for (uint32_t i = 0; i < n * n; i++)
 		g[i] = satf(0.5f + 0.5f * h[i]);
-	return pm_texture(a, pm_normal_map(h, g, n, n, 1.9f), PM_TEX_NORMAL);
+	return pm_texture(a, pm_normal_map(h, g, n, n, 1.9f), PM_TEX_NORMAL | PM_TEX_DXT5);
 }
 
 static vec3 gem_env(vec3 d, const void *arg)
@@ -377,7 +400,9 @@ static vec3 gold_env(vec3 d, const void *arg)
 
 /* ============================================================== geometry */
 
-static void column(struct pm_mesh *m, float x, float z, float height, bool broken)
+enum detail { NEAR, FAR, MIRROR };
+
+static void column(struct pm_mesh *m, float x, float z, float height, bool broken, enum detail lod)
 {
 	static const float base[][2] = {
 		{ 0.74f, 0.14f }, { 0.74f, 0.20f }, { 0.79f, 0.25f }, { 0.79f, 0.33f },
@@ -388,12 +413,36 @@ static void column(struct pm_mesh *m, float x, float z, float height, bool broke
 		{ 0.47f, 0 }, { 0.53f, 0.04f }, { 0.53f, 0.09f }, { 0.47f, 0.13f }, { 0.48f, 0.2f },
 		{ 0.56f, 0.32f }, { 0.68f, 0.42f }, { 0.74f, 0.48f }, { 0.74f, 0.52f },
 	};
+	/* the same with only what still shows from afar */
+	static const float plain_base[][2] = {
+		{ 0.74f, 0.14f }, { 0.79f, 0.25f }, { 0.79f, 0.33f }, { 0.64f, 0.42f }, { 0.68f, 0.52f },
+		{ 0.58f, 0.58f },
+	};
+	static const float plain_capital[][2] = {
+		{ 0.47f, 0 }, { 0.53f, 0.04f }, { 0.53f, 0.09f }, { 0.47f, 0.13f }, { 0.56f, 0.32f },
+		{ 0.74f, 0.48f }, { 0.74f, 0.52f },
+	};
+	static const int seg[] = { 24, 16, 10 };
 	const cel_mat4 at = pm_trans(x, BANK_TOP, z);
 
 	m->m = at;
 	pm_box(m, v3(0, 0.07f, 0), v3(0.86f, 0.07f, 0.86f));
-	pm_lathe(m, base, PM_COUNT(base), 28, 4, 0.5f);
-	pm_fluted(m, 0.56f, 0.46f, 0.56f, height, 16, 4, 9, 0.11f);
+	if (lod == NEAR)
+		pm_lathe(m, base, PM_COUNT(base), seg[lod], 4, 0.5f);
+	else
+		pm_lathe(m, plain_base, PM_COUNT(plain_base), seg[lod], 4, 0.5f);
+	if (lod == MIRROR) {	/* the ripples swallow the flutes */
+		pm_fluted(m, 0.54f, 0.44f, 0.56f, height, 12, 1, 5, 0);
+	} else if (lod == NEAR) {
+		pm_fluted(m, 0.56f, 0.46f, 0.56f, height, 16, 4, 6, 0.11f);
+	} else {	/* one vertex per groove has no shape to shade, but a tone */
+		const uint32_t first = m->nv;
+
+		pm_fluted(m, 0.56f, 0.46f, 0.56f, height, 16, 2, 6, 0.11f);
+		for (uint32_t v = first; v < m->nv; v++)
+			if ((v - first) % (16 * 2 + 1) & 1)
+				m->v[v].c = 0xffb0b0b0;
+	}
 	if (broken) {	/* a jagged cone closes the shaft */
 		const float top[][2] = { { 0.52f, height - 0.02f }, { 0.36f, height + 0.14f },
 					 { 0.10f, height + 0.05f }, { 0.01f, height + 0.22f } };
@@ -401,93 +450,176 @@ static void column(struct pm_mesh *m, float x, float z, float height, bool broke
 		pm_lathe(m, top, 4, 9, 1, 1);
 	} else {
 		m->m = pm_mul(at, pm_trans(0, height, 0));
-		pm_lathe(m, capital, PM_COUNT(capital), 28, 4, 0.5f);
+		if (lod == NEAR)
+			pm_lathe(m, capital, PM_COUNT(capital), seg[lod], 4, 0.5f);
+		else
+			pm_lathe(m, plain_capital, PM_COUNT(plain_capital), seg[lod], 4, 0.5f);
 		pm_box(m, v3(0, 0.60f, 0), v3(0.84f, 0.08f, 0.84f));
 	}
 	cel_mat4_identity(&m->m);
+	pm_end_chunk(m);
 }
 
-static void entablature(struct pm_mesh *m, float x, float z0, float z1)
+/* In two halves, one for the fire in front and one for the fire behind. */
+static void entablature(struct pm_mesh *m, float x, float z0, float z1, enum detail lod)
 {
-	const float y = BANK_TOP + 5.18f, zc = (z0 + z1) / 2, hz = (z1 - z0) / 2;
+	const float y = BANK_TOP + 5.18f, zc = (z0 + z1) / 2, hz = (z1 - z0) / 2, cell = m->cell;
 
 	pm_box(m, v3(x, y + 0.22f, zc), v3(0.60f, 0.22f, hz));
-	pm_box(m, v3(x, y + 0.60f, zc), v3(0.54f, 0.16f, hz - 0.06f));
+	pm_box(m, v3(x, y + 0.60f, zc), v3(0.54f, 0.16f, hz));
 	pm_box(m, v3(x, y + 0.98f, zc), v3(0.84f, 0.12f, hz + 0.12f));
+	if (lod == MIRROR)
+		return;
 	pm_box(m, v3(x, y + 1.15f, zc), v3(0.74f, 0.05f, hz + 0.02f));
-	for (float z = z0 + 0.3f; z < z1; z += 0.5f) {	/* dentils */
-		float cell = m->cell;
+	m->cell = 0;
+	for (float z = z0 + 0.3f; z < z1; z += 0.5f) {	/* dentils, their backs are in the beam */
+		for (int side = -1; side <= 1; side += 2) {
+			const float s = (float)side, face = x + s * 0.70f, d = s * 0.14f;
 
-		m->cell = 0;
-		pm_box(m, v3(x, y + 0.80f, z), v3(0.70f, 0.07f, 0.14f));
-		m->cell = cell;
-	}
-}
-
-/* Contact shadows and a dark waterline, baked into the vertex colours. */
-static void bake_occlusion(struct pm_mesh *m)
-{
-	for (uint32_t i = 0; i < m->nv; i++) {
-		struct pm_build_vtx *v = &m->v[i];
-		float k = 1, x = fabsf(v->p[0]), y = v->p[1], z = v->p[2];
-
-		if (v->n[1] > 0.7f && y > 0.5f && y < 0.6f) {	/* bank tops */
-			for (uint32_t c = 0; c < PM_COUNT(col_z); c++) {
-				float dx = x - COL_X, dz = z - col_z[c];
-
-				k *= 1 - 0.62f * expf(-fmaxf(sqrtf(dx * dx + dz * dz) - 0.8f, 0) * 2.2f);
-			}
+			pm_patch(m, v3(face, y + 0.73f, z + d), v3(0, 0, -2 * d), v3(0, 0.14f, 0));
+			pm_patch(m, v3(face - s * 0.16f, y + 0.73f, z - d), v3(s * 0.16f, 0, 0), v3(0, 0, 2 * d));
+			pm_patch(m, v3(x + 0.62f * s - 0.08f, y + 0.73f, z + 0.14f), v3(0.16f, 0, 0), v3(0, 0.14f, 0));
+			pm_patch(m, v3(x + 0.62f * s + 0.08f, y + 0.73f, z - 0.14f), v3(-0.16f, 0, 0), v3(0, 0.14f, 0));
 		}
-		if (y > 5.2f && v->n[1] < -0.5f)	/* undersides of the beams */
-			k *= 0.62f;
-		if (y < 0.35f)
-			k *= 0.45f + 0.55f * smooth(-0.05f, 0.35f, y);
-		v->c = argb(v3(k, k, k), 1);
 	}
+	m->cell = cell;
 }
 
-static void build_temple(struct pm_app *a, struct water *w)
+static vec3 fire_on(const struct pm_build_vtx *v, uint32_t fire)
+{
+	return pm_shade_point(v3(v->p[0], v->p[1], v->p[2]), v3(v->n[0], v->n[1], v->n[2]),
+			      vadd(fire_pos[fire], v3(0, 0.45f, 0)), vmul(fire_light, FIRE_MEAN), FIRE_REACH);
+}
+
+static float occlusion(const struct pm_build_vtx *v)
+{
+	const float x = fabsf(v->p[0]), y = v->p[1], z = v->p[2];
+	float k = 1;
+
+	if (v->n[1] > 0.7f && y > 0.5f && y < 0.6f) {	/* bank tops */
+		for (uint32_t c = 0; c < PM_COUNT(col_z); c++) {
+			float dx = x - COL_X, dz = z - col_z[c];
+
+			k *= 1 - 0.62f * expf(-fmaxf(sqrtf(dx * dx + dz * dz) - 0.8f, 0) * 2.2f);
+		}
+	}
+	if (y > 5.2f && v->n[1] < -0.5f)	/* undersides of the beams */
+		k *= 0.62f;
+	if (y < 0.35f)
+		k *= 0.45f + 0.55f * smooth(-0.05f, 0.35f, y);
+	return k;
+}
+
+static void bake_vertex(struct pm_build_vtx *v, uint32_t live)
+{
+	const vec3 p = v3(v->p[0], v->p[1], v->p[2]), n = v3(v->n[0], v->n[1], v->n[2]);
+	const float k = occlusion(v) * (float)(v->c & 255) / 255;
+	vec3 c = vadd(ambient_light, pm_shade_point(p, n, crystal_pos, crystal_light, CRYSTAL_REACH));
+
+	for (uint32_t i = 0; i < PM_COUNT(far_light); i++)
+		c = vadd(c, pm_shade_dir(n, far_light[i].shines, far_light[i].color));
+	for (uint32_t f = 0; f < NUM_FIRES; f++)
+		if (f != live)
+			c = vadd(c, fire_on(v, f));
+	c = vmul(c, k);
+	if (live < NUM_FIRES)	/* the hardware does not know about the shadows */
+		c = vmad(c, fire_on(v, live), k - 1);
+	v->c = argb(v3(fmaxf(c.x, 0), fmaxf(c.y, 0), fmaxf(c.z, 0)), 1);
+}
+
+/*
+ * Contact shadows and a dark waterline, times all light that does not change: the sky,
+ * the crystal, and the fires at their mean brightness. Only the fire that a chunk gets
+ * most of is left to the hardware; its flicker is what one would see.
+ */
+static struct prelit bake_light(struct pm_app *a, struct pm_mesh *m)
+{
+	struct prelit out;
+
+	pm_end_chunk(m);
+	out.fire = pm_alloc(a, m->nc);
+	for (uint32_t c = 0; c < m->nc; c++) {
+		float most[NUM_FIRES] = { 0 };
+
+		for (uint32_t i = 0; i < m->chunk[c].nv; i++) {
+			const struct pm_build_vtx *v = &m->v[m->chunk[c].v0 + i];
+
+			for (uint32_t f = 0; f < NUM_FIRES; f++)
+				most[f] = fmaxf(most[f], fire_on(v, f).x);
+		}
+		out.fire[c] = NUM_FIRES;
+		for (uint32_t f = 0, best = 0; f < NUM_FIRES; f++) {
+			if (most[f] < most[best] || most[f] < 0.2f)
+				continue;
+			best = f;
+			out.fire[c] = (uint8_t)f;
+		}
+		for (uint32_t i = 0; i < m->chunk[c].nv; i++)
+			bake_vertex(&m->v[m->chunk[c].v0 + i], out.fire[c]);
+	}
+	out.g = pm_upload(a, m, CEL_BUF_VRAM_LOW);
+	return out;
+}
+
+static void build_marble(struct pm_app *a, struct water *w, enum detail lod)
 {
 	struct pm_mesh m;
 
-	/* marble: columns, beams, the moon gate */
-	pm_mesh_init(&m, 0.9f, 0.4f);
+	/* columns, beams, the moon gate */
+	pm_mesh_init(&m, lod == MIRROR ? 2.4f : 1.2f, 0.4f);
 	for (int side = -1; side <= 1; side += 2) {
 		for (uint32_t c = 0; c < PM_COUNT(col_z); c++) {
 			bool broken = side > 0 && c == 0;
 
-			column(&m, (float)side * COL_X, col_z[c], broken ? 2.5f : 4.5f, broken);
+			column(&m, (float)side * COL_X, col_z[c], broken ? 2.5f : 4.5f, broken,
+			       lod == NEAR && c > 1 ? FAR : lod);
 		}
 	}
-	entablature(&m, -COL_X, -11, 7);
-	entablature(&m, COL_X, -11, 3.1f);
-	/* a fallen drum next to the broken column */
-	m.m = pm_mul(pm_trans(7.3f, BANK_TOP + 0.46f, 7.3f),
-		     pm_mul(pm_rot(0.5f, 0, 1, 0), pm_rot(PM_PI / 2, 0, 0, 1)));
-	pm_fluted(&m, 0.5f, 0.48f, -0.6f, 0.6f, 16, 4, 2, 0.11f);
+	for (int side = -1; side <= 1; side += 2) {
+		entablature(&m, (float)side * COL_X, -11, -1, lod);
+		pm_end_chunk(&m);
+		entablature(&m, (float)side * COL_X, -1, side < 0 ? 7 : 3.1f, lod);
+		pm_end_chunk(&m);
+	}
+	if (lod != MIRROR) {	/* a fallen drum next to the broken column */
+		m.m = pm_mul(pm_trans(7.3f, BANK_TOP + 0.46f, 7.3f),
+			     pm_mul(pm_rot(0.5f, 0, 1, 0), pm_rot(PM_PI / 2, 0, 0, 1)));
+		pm_fluted(&m, 0.5f, 0.48f, -0.6f, 0.6f, 16, 4, 2, 0.11f);
+		pm_end_chunk(&m);
+	}
 	/* the gate: a ring standing on two piers behind the altar */
 	m.cell = 0.7f;
 	m.uv = 0.5f;
 	m.m = pm_trans(0, 3.7f, -13);
-	pm_arch(&m, 3.35f, 3.6f, 0.42f, -0.75f, PM_PI + 0.75f, 64);
-	pm_arch(&m, 3.6f, 4.25f, 0.55f, -0.75f, PM_PI + 0.75f, 64);
-	pm_arch(&m, 4.25f, 4.45f, 0.66f, -0.55f, PM_PI + 0.55f, 64);
+	pm_arch(&m, 3.35f, 3.6f, 0.42f, -0.75f, PM_PI + 0.75f, lod == MIRROR ? 24 : 48);
+	pm_arch(&m, 3.6f, 4.25f, 0.55f, -0.75f, PM_PI + 0.75f, lod == MIRROR ? 24 : 48);
+	pm_arch(&m, 4.25f, 4.45f, 0.66f, -0.55f, PM_PI + 0.55f, lod == MIRROR ? 24 : 48);
 	cel_mat4_identity(&m.m);
 	pm_box(&m, v3(0, 8.35f, -13), v3(0.42f, 0.55f, 0.72f));	/* keystone */
 	for (int side = -1; side <= 1; side += 2) {
 		pm_box(&m, v3((float)side * 3.7f, 0.65f, -13), v3(1.05f, 0.65f, 1.0f));
 		pm_box(&m, v3((float)side * 3.7f, 1.42f, -13), v3(1.2f, 0.12f, 1.15f));
 	}
-	bake_occlusion(&m);
-	w->marble = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
+	w->marble[lod == MIRROR] = bake_light(a, &m);
+}
 
-	/* dressed stone: banks, altar steps, pedestals, a far aqueduct */
-	pm_mesh_init(&m, 0.62f, 0.42f);
-	for (int side = -1; side <= 1; side += 2) {
-		float x = (float)side * (BANK_IN + BANK_OUT) / 2, hx = (BANK_OUT - BANK_IN) / 2;
+/* Dressed stone: banks, altar steps, pedestals, a far aqueduct. */
+static void build_stone(struct pm_app *a, struct water *w, enum detail lod)
+{
+	const float cell = lod == MIRROR ? 1.4f : 0.62f;
+	struct pm_mesh m;
 
-		pm_box(&m, v3(x, 0.215f, 1), v3(hx, 0.275f, 13));
-		pm_box(&m, v3(x, BANK_TOP - 0.06f, 1), v3(hx + 0.1f, 0.06f, 13.1f));
+	pm_mesh_init(&m, cell, 0.42f);
+	for (int k = 0; k < 4; k++) {	/* a fire on each quarter */
+		const float x = (k & 1 ? 1 : -1) * (BANK_IN + BANK_OUT) / 2, hx = (BANK_OUT - BANK_IN) / 2;
+		const float z = k & 2 ? 7 : -6, hz = k & 2 ? 7 : 6;
+
+		/* only the sides towards the water and the camera ever show */
+		m.cell = lod == MIRROR ? cell : 1.2f;
+		pm_box(&m, v3(x, 0.215f, z), v3(hx, 0.275f, hz));
+		m.cell = cell;
+		pm_box(&m, v3(x, BANK_TOP - 0.06f, z), v3(hx + 0.1f, 0.06f, hz + (k & 2 ? 0.1f : 0)));
+		pm_end_chunk(&m);
 	}
 	for (int i = 0; i < 4; i++) {
 		float h = 3.1f - 0.55f * (float)i, y = 0.17f + 0.34f * (float)i;
@@ -502,7 +634,8 @@ static void build_temple(struct pm_app *a, struct water *w)
 		};
 
 		m.m = pm_trans(crystal_pos.x, 0, crystal_pos.z);
-		pm_lathe(&m, altar, PM_COUNT(altar), 32, 4, 0.5f);
+		pm_lathe(&m, altar, PM_COUNT(altar), lod == MIRROR ? 14 : 24, 4, 0.5f);
+		pm_end_chunk(&m);
 	}
 	for (uint32_t i = 0; i < NUM_FIRES; i++) {
 		static const float ped[][2] = {
@@ -511,7 +644,8 @@ static void build_temple(struct pm_app *a, struct water *w)
 		};
 
 		m.m = pm_trans(fire_pos[i].x, BANK_TOP, fire_pos[i].z);
-		pm_lathe(&m, ped, PM_COUNT(ped), 16, 2, 1);
+		pm_lathe(&m, ped, PM_COUNT(ped), lod == MIRROR ? 8 : 16, 2, 1);
+		pm_end_chunk(&m);
 	}
 	m.cell = 0;
 	for (int side = -1; side <= 1; side += 2) {	/* ruined aqueducts out in the lake */
@@ -529,8 +663,17 @@ static void build_temple(struct pm_app *a, struct water *w)
 			pm_box(&m, v3(0, 4.1f, 0), v3(4.3f, 0.42f, 0.95f));
 		}
 	}
-	bake_occlusion(&m);
-	w->stone = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
+	w->stone[lod == MIRROR] = bake_light(a, &m);
+}
+
+static void build_temple(struct pm_app *a, struct water *w)
+{
+	struct pm_mesh m;
+
+	build_marble(a, w, NEAR);
+	build_marble(a, w, MIRROR);
+	build_stone(a, w, NEAR);
+	build_stone(a, w, MIRROR);
 
 	/* below the surface: floor and bank walls, never mirrored */
 	pm_mesh_init(&m, 0.8f, 0.42f);
@@ -554,7 +697,8 @@ static void build_temple(struct pm_app *a, struct water *w)
 		};
 
 		m.m = pm_trans(fire_pos[i].x, BANK_TOP, fire_pos[i].z);
-		pm_lathe(&m, bowl, PM_COUNT(bowl), 24, 1, 1);
+		pm_lathe(&m, bowl, PM_COUNT(bowl), 20, 1, 1);
+		pm_end_chunk(&m);
 	}
 	w->bronze = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 
@@ -562,13 +706,10 @@ static void build_temple(struct pm_app *a, struct water *w)
 	pm_gem(&m, 0.66f, 1.55f, 1.20f, 0.45f, 6);
 	w->crystal = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 	pm_mesh_init(&m, 0, 1);
-	pm_torus(&m, 1, 0.035f, 64, 8);
+	pm_torus(&m, 1, 0.035f, 56, 6);
 	w->ring = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 
-	/*
-	 * The stencil mask is a little larger than the visible water, but leaves out
-	 * what the banks stand on: basin, lake on both sides, lake behind.
-	 */
+	/* For the size on the screen: basin, lake on both sides, lake behind. */
 	pm_mesh_init(&m, 0, 1);
 	pm_patch(&m, v3(-BANK_IN - 1, 0, 14.2f), v3(2 * BANK_IN + 2, 0, 0), v3(0, 0, -25.2f));
 	pm_patch(&m, v3(-400, 0, 14.2f), v3(400 - BANK_OUT + 0.2f, 0, 0), v3(0, 0, -25.2f));
@@ -671,15 +812,9 @@ static const cel_rc_desc rc_caustic = {
 	.color0 = 0xff789c90,
 };
 
-static const cel_stencil in_water = {
-	.enable = true, .func = NV_CMP_EQUAL, .ref = 1, .read_mask = 0xff, .write_mask = 0,
-	.fail = NV_STENCIL_KEEP, .zfail = NV_STENCIL_KEEP, .zpass = NV_STENCIL_KEEP,
-};
-
 static void bake_world(struct pm_app *a, struct water *w, enum world_state id, cel_state_desc d)
 {
 	w->st[id][0] = pm_state(a, &d);
-	d.stencil = in_water;
 	if (d.cull)
 		d.cull = d.cull == CEL_CULL_BACK ? CEL_CULL_FRONT : CEL_CULL_BACK;
 	w->st[id][1] = pm_state(a, &d);
@@ -694,7 +829,8 @@ static void bake_all(struct pm_app *a, struct water *w)
 	cel_state_desc d;
 	int err;
 
-	w->refl_rt = pm_target(a, &(cel_target_desc){ a->w, a->h, CEL_FMT_A8R8G8B8, CEL_FMT_NONE });
+	w->refl_rt = pm_target(a, &(cel_target_desc){ a->w / REFL_X, a->h / REFL_Y,
+		a->bpp == 16 ? CEL_FMT_R5G6B5 : CEL_FMT_X8R8G8B8, a->bpp == 16 ? CEL_FMT_Z16 : CEL_FMT_Z24S8 });
 	err = cel_texture_from_target(w->refl_rt, &refl);
 	pm_keep_tex(a, refl, err);
 
@@ -717,8 +853,8 @@ static void bake_all(struct pm_app *a, struct water *w)
 
 	d = (cel_state_desc){
 		.combiner = &pm_rc_lit2x_fog, .depth = CEL_DEPTH_LEQUAL, .cull = CEL_CULL_BACK,
-		.tex = { marble_texture(a) }, .lighting = true, .normalize = true,
-		.color_material = CEL_CM_AMBIENT | CEL_CM_DIFFUSE,
+		.tex = { marble_texture(a) }, .lighting = true,
+		.color_material = CEL_CM_EMISSION,	/* the baked light */
 	};
 	bake_world(a, w, S_MARBLE, d);
 	d.tex[0] = stone_texture(a);
@@ -730,11 +866,11 @@ static void bake_all(struct pm_app *a, struct water *w)
 	rc_gem.color0 = 0xa0b8c8d0;
 	d = (cel_state_desc){
 		.combiner = &rc_gold, .depth = CEL_DEPTH_LEQUAL, .cull = CEL_CULL_BACK,
-		.tex = { pm_cube(a, 64, gold_env, NULL) }, .sampler[0] = mirror,
+		.tex = { pm_cube(a, 64, gold_env, NULL, 0) }, .sampler[0] = mirror,
 		.lighting = true, .normalize = true, .secondary_color = true,
 	};
 	bake_world(a, w, S_BRONZE, d);
-	d.tex[0] = pm_cube(a, 64, gem_env, NULL);
+	d.tex[0] = pm_cube(a, 64, gem_env, NULL, 0);
 	d.combiner = &rc_gem;
 	d.cull = CEL_CULL_FRONT;	/* the far facets, seen through the near ones */
 	bake_world(a, w, S_GEM_IN, d);
@@ -742,21 +878,16 @@ static void bake_all(struct pm_app *a, struct water *w)
 	d.blend = CEL_BLEND_ALPHA;
 	bake_world(a, w, S_GEM, d);
 
-	w->mark = pm_state(a, &(cel_state_desc){
-		.color_write_disable = CEL_NO_COLOR,
-		.stencil = { .enable = true, .func = NV_CMP_ALWAYS, .ref = 1, .read_mask = 0xff,
-			     .write_mask = 0xff, .fail = NV_STENCIL_KEEP, .zfail = NV_STENCIL_KEEP,
-			     .zpass = NV_STENCIL_REPLACE },
-	});
 	w->s_floor = pm_state(a, &(cel_state_desc){
 		.combiner = &pm_rc_lit2x, .tex = { mosaic_texture(a) }, .depth = CEL_DEPTH_LEQUAL,
+		.sampler[0].min = PM_BILINEAR,
 		.cull = CEL_CULL_BACK,
 	});
 	w->s_caustic = pm_state(a, &(cel_state_desc){
 		.combiner = &rc_caustic, .tex = { caustic, caustic },
 		.depth = CEL_DEPTH_LEQUAL_NOWRITE, .cull = CEL_CULL_BACK,
 		.blend = CEL_BLEND(NV_BLEND_DST_COLOR, NV_BLEND_ONE),
-		.sampler = { { .matrix = true }, { .matrix = true } },
+		.sampler = { { .matrix = true, .min = PM_BILINEAR }, { .matrix = true, .min = PM_BILINEAR } },
 	});
 	w->s_water = pm_state(a, &(cel_state_desc){
 		.combiner = &rc_water, .tex = { refl, ripple }, .depth = CEL_DEPTH_LEQUAL,
@@ -786,20 +917,37 @@ static float flicker(float t, uint32_t i)
 	       0.10f * pm_noise(t * 5, (float)i * 3.7f, 256, 91);
 }
 
-static void set_lights(struct pm_app *a, const struct water *w, const cel_mat4 *view)
+static cel_light fire(const struct water *w, const cel_mat4 *view, uint32_t i)
 {
-	cel_light l[8];
+	return pm_point_light(view, vadd(fire_pos[i], v3(0, 0.45f, 0)), vmul(fire_light, w->flick[i]), FIRE_REACH);
+}
 
-	l[0] = pm_dir_light(view, v3(0.45f, -0.75f, -0.75f), v3(0.20f, 0.25f, 0.46f));	/* moonlit sky */
-	l[1] = pm_dir_light(view, v3(-0.12f, -0.22f, 1), v3(1.05f, 0.46f, 0.20f));	/* afterglow */
-	l[2] = pm_dir_light(view, v3(0.1f, 1, 0.45f), v3(0.22f, 0.11f, 0.15f));	/* off the lake */
-	l[3] = pm_point_light(view, crystal_pos, v3(0.25f, 1.05f, 1.25f), 6.5f);
-	for (uint32_t i = 0; i < NUM_FIRES; i++)
-		l[4 + i] = pm_point_light(view, vadd(fire_pos[i], v3(0, 0.45f, 0)),
-					  vmul(v3(1.35f, 0.62f, 0.20f), w->flick[i]), 6);
-	pm_lights(a, 8, l);
-	cel_scene_ambient(a->cb, 0.17f, 0.13f, 0.25f);
-	a->active_lights = 8;
+static void draw_prelit(struct pm_app *a, const struct water *w, const struct prelit *p, const cel_mat4 *view)
+{
+	const cel_mat4 vp = pm_mul(a->proj, *view);
+	uint8_t visible[64];
+
+	if (p->g.nc > sizeof(visible))
+		pm_die(a, "too many chunks");
+	pm_bind_mesh(a, &p->g, PM_LIT | PM_COLOR);
+	for (uint32_t f = 0; f <= NUM_FIRES; f++) {
+		uint32_t any = 0;
+
+		for (uint32_t k = 0; k < p->g.nc; k++) {
+			visible[k] = p->fire[k] == f && pm_box_visible(&vp, p->g.chunk[k].mid, p->g.chunk[k].half);
+			any |= visible[k];
+		}
+		if (!any)
+			continue;
+		if (f < NUM_FIRES) {
+			const cel_light l = fire(w, view, f);
+
+			pm_lights(a, 1, &l);
+		} else {
+			pm_lights(a, 0, NULL);
+		}
+		pm_draw_visible(a, &p->g, visible);
+	}
 }
 
 static cel_mat4 crystal_matrix(float t)
@@ -823,6 +971,7 @@ static void draw_world(struct pm_app *a, struct water *w, const cel_mat4 *view, 
 		.specular = { 1, 1, 1 }, .shininess = 30,
 	};
 	const cel_mat4 to_world = pm_eye_to_world_rot(view);
+	cel_light l[4];
 	cel_mat4 m;
 
 	cel_matrix(a->cb, CEL_MAT_MV0, view);
@@ -835,17 +984,31 @@ static void draw_world(struct pm_app *a, struct water *w, const cel_mat4 *view, 
 	pm_bind(a, w->st[S_RIDGE][mirror]);
 	pm_draw(a, &w->ridges, PM_COLOR);
 
-	set_lights(a, w, view);
+	/* emission comes from the vertices and has the ambient light in it */
+	cel_scene_ambient(a->cb, 0, 0, 0);
 	cel_set_material(a->cb, &(cel_material){ .diffuse = { 1, 1, 1, 1 }, .shininess = 1 });
 	pm_bind(a, w->st[S_STONE][mirror]);
-	pm_draw(a, &w->stone, PM_LIT | PM_COLOR);
+	draw_prelit(a, w, &w->stone[mirror], view);
 	pm_bind(a, w->st[S_MARBLE][mirror]);
-	pm_draw(a, &w->marble, PM_LIT | PM_COLOR);
+	draw_prelit(a, w, &w->marble[mirror], view);
 
 	cel_matrix(a->cb, CEL_MAT_TEX0, &to_world);
 	cel_set_material(a->cb, &bronze);
+	cel_scene_ambient(a->cb, ambient_light.x, ambient_light.y, ambient_light.z);
 	pm_bind(a, w->st[S_BRONZE][mirror]);
-	pm_draw(a, &w->bronze, PM_NORMAL);
+	for (uint32_t i = 0; i < 3; i++)
+		l[i] = pm_dir_light(view, far_light[i].shines, far_light[i].color);
+	for (uint32_t i = 0; i < NUM_FIRES; i++) {	/* every bowl in the light of its own fire */
+		uint8_t one[NUM_FIRES] = { 0 };
+
+		one[i] = 1;
+		l[3] = fire(w, view, i);
+		pm_lights(a, 4, l);
+		pm_bind_mesh(a, &w->bronze, PM_NORMAL);
+		pm_draw_visible(a, &w->bronze, one);
+	}
+	l[3] = pm_point_light(view, crystal_pos, crystal_light, CRYSTAL_REACH);
+	pm_lights(a, 4, l);
 	cel_set_material(a->cb, &gold);
 	for (int i = 0; i < 2; i++) {	/* gyroscope rings */
 		float s = 1.75f + 0.30f * (float)i;
@@ -923,8 +1086,6 @@ static void build_glows(struct pm_app *a, struct water *w)
 	w->flare = pm_sprite_batch(a, &a->view, &(struct pm_sprite){
 		.pos = vadd(crystal_pos, v3(0, 0.1f, 0)), .size = 3.0f + 0.15f * sinf(t * 3),
 		.angle = 0.1f * sinf(t * 0.4f), .color = 0xec9adcec }, 1);
-	w->moon = pm_sprite_batch(a, &a->view, &(struct pm_sprite){
-		.pos = { -78, 123, -380 }, .size = 26, .color = 0xffffffff }, 1);
 }
 
 static void draw_glows(struct pm_app *a, struct water *w, const cel_mat4 *view, int mirror)
@@ -1029,8 +1190,8 @@ static void draw_water(struct pm_app *a, struct water *w)
 {
 	struct water_frame f = {
 		.vp = pm_mul(a->proj, a->view), .sun = vnorm(v3(0.055f, 0.13f, -1)),
-		.half_w = (float)a->w * 0.5f, .half_h = (float)a->h * 0.5f,
-		.bend_x = (float)a->h * 0.55f, .bend_y = (float)a->h * 1.0f,
+		.half_w = (float)(a->w / REFL_X) * 0.5f, .half_h = (float)(a->h / REFL_Y) * 0.5f,
+		.bend_x = (float)a->h * 0.55f / REFL_X, .bend_y = (float)a->h * 1.0f / REFL_Y,
 	};
 	const uint32_t stride = sizeof(struct water_vtx);
 	/* plan view, scrolling */
@@ -1097,7 +1258,7 @@ static void water_frame(struct pm_app *a, void *priv)
 	struct water *w = priv;
 	const float t = a->t;
 	const cel_mat4 flip = pm_scale(1, -1, 1);
-	int x0 = (int)a->w, y0 = (int)a->h, x1 = 0, y1 = 0, mx, my;
+	int x0 = (int)a->w, y0 = (int)a->h, x1 = 0, y1 = 0, mx, my, water[4];
 	cel_mat4 mirror, ta, tb, vp;
 
 	pm_camera(a, v3(-0.75f + 0.5f * sinf(t * 0.21f), 2.35f + 0.12f * sinf(t * 0.4f), 15.2f),
@@ -1117,36 +1278,38 @@ static void water_frame(struct pm_app *a, void *priv)
 		x1 = c[0] + c[2] > x1 ? c[0] + c[2] : x1;
 		y1 = c[1] + c[3] > y1 ? c[1] + c[3] : y1;
 	}
-	for (uint32_t i = 0; i < NUM_FIRES; i++)
-		w->flick[i] = flicker(t, i);
-	build_glows(a, w);
-
-	pm_pass(a, "water mask", PM_ZW, 0);
-	pm_clear(a, CEL_CLEAR_ALL, 0xff8c4658);
-	cel_matrix(a->cb, CEL_MAT_MV0, &a->view);
-	pm_bind(a, w->mark);
-	pm_draw(a, &w->mask, PM_POS);
-
-	pm_pass(a, "mirrored temple", PM_CW | PM_ZR | PM_ZW, 1.5f);
-	pm_scissor(a, x0, y0, x1 - x0, y1 - y0);
-	draw_world(a, w, &mirror, 1);
-	pm_pass(a, "mirrored fire", PM_CW | PM_CR | PM_ZR, 4);
-	pm_scissor(a, x0, y0, x1 - x0, y1 - y0);
-	draw_glows(a, w, &mirror, 1);
+	memcpy(water, (int[4]){ x0, y0, x1 - x0, y1 - y0 }, sizeof(water));
 	/* the steepest waves reach this far beyond it */
 	mx = (int)a->h * 3 / 100 + 2;
 	my = (int)a->h * 8 / 100 + 2;
-	{
-		int bx0 = x0 > mx ? x0 - mx : 0, bx1 = x1 + mx < (int)a->w ? x1 + mx : (int)a->w;
-		int by0 = y0 > my ? y0 - my : 0, by1 = y1 + my < (int)a->h ? y1 + my : (int)a->h;
+	x0 = (x0 > mx ? x0 - mx : 0) / REFL_X;
+	y0 = (y0 > my ? y0 - my : 0) / REFL_Y;
+	x1 = (x1 + mx < (int)a->w ? x1 + mx : (int)a->w) / REFL_X;
+	y1 = (y1 + my < (int)a->h ? y1 + my : (int)a->h) / REFL_Y;
 
-		pm_blit(a, w->refl_rt, bx0, by0, a->rt, bx0, by0, bx1 - bx0, by1 - by0);
-	}
+	for (uint32_t i = 0; i < NUM_FIRES; i++)
+		w->flick[i] = flicker(t, i);
+	w->moon = pm_sprite_batch(a, &a->view, &(struct pm_sprite){
+		.pos = { -78, 123, -380 }, .size = 26, .color = 0xffffffff }, 1);
+	a->active_lights = PM_COUNT(far_light) + 1 + NUM_FIRES;
+
+	pm_pass(a, "mirrored temple", PM_CW | PM_ZR | PM_ZW, 1.5f);
+	pm_set_target(a, w->refl_rt);
+	pm_scissor(a, x0, y0, x1 - x0, y1 - y0);
+	pm_clear(a, CEL_CLEAR_DEPTH | CEL_CLEAR_STENCIL, 0);	/* the sky covers it all */
+	draw_world(a, w, &mirror, 1);
+	pm_flush(a);	/* that keeps the GPU busy while the sprites are made */
+	build_glows(a, w);
+	pm_pass(a, "mirrored fire", PM_CW | PM_CR | PM_ZR, 4);
+	pm_scissor(a, x0, y0, x1 - x0, y1 - y0);
+	draw_glows(a, w, &mirror, 1);
 
 	pm_pass(a, "temple", PM_CW | PM_ZR | PM_ZW, 1.5f);
-	/* the mirror image touched nothing else */
-	pm_scissor(a, x0, y0, x1 - x0, y1 - y0);
+	pm_set_target(a, a->rt);
 	pm_clear(a, CEL_CLEAR_DEPTH | CEL_CLEAR_STENCIL, 0);
+	/* above the water every pixel gets drawn, but one can look past the basin */
+	pm_scissor(a, water[0], water[1], water[2], water[3]);
+	pm_clear(a, CEL_CLEAR_COLOR, 0xff8c4658);
 	pm_scissor_off(a);
 	draw_world(a, w, &a->view, 0);
 
@@ -1174,7 +1337,7 @@ static void water_frame(struct pm_app *a, void *priv)
 const struct pm_scene pm_scene_water = {
 	.title = "CELSIUS WATER TEMPLE",
 	.file = "scene1_water_temple",
-	.tech = "STENCIL MIRROR + DOT3 GLINT + FRESNEL COMBINERS + CAUSTICS",
+	.tech = "RENDER-TO-TEXTURE MIRROR + DOT3 GLINT + FRESNEL COMBINERS + CAUSTICS",
 	.hero_time = 4,
 	.init = water_init,
 	.frame = water_frame,

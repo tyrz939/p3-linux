@@ -191,6 +191,7 @@ static const struct method methods_array[] = {
 };
 
 static const struct method methods_m2mf[] = {
+	M(NV03_M2MF_DMA_NOTIFY, 1, HEX, "M2MF_DMA_NOTIFY"),
 	M(NV03_M2MF_DMA_IN, 1, HEX, "M2MF_DMA_IN"),
 	M(NV03_M2MF_DMA_OUT, 1, HEX, "M2MF_DMA_OUT"),
 	M(NV03_M2MF_OFFSET_IN, 1, HEX, "M2MF_OFFSET_IN"),
@@ -599,8 +600,26 @@ static void check_surface(struct vctx *v, bool zeta)
 		    (unsigned long long)end, (unsigned long long)limit);
 }
 
+/* Cube maps take their third axis from q, so q must not be stuck at 1. */
+static void check_cube(struct vctx *v, uint32_t u, bool arrays)
+{
+	const uint32_t *q_row = &v->reg[(NV10TCL_TX_MATRIX(u) + 48) / 4];
+	const uint32_t array = NV10TCL_VERTEX_ARRAY_FORMAT(CEL_ATTR_TEX0 + u);
+
+	if (!reg_on(v, NV10TCL_TX_ENABLE(u)) || !known(v, NV10TCL_TX_FORMAT(u)) ||
+	    !(reg(v, NV10TCL_TX_FORMAT(u)) & NV10TCL_TX_FORMAT_CUBE_MAP) ||
+	    !known(v, NV10TCL_TX_MATRIX_ENABLE(u)) || !known(v, NV10TCL_TX_MATRIX(u) + 60))
+		return;
+	if (reg(v, NV10TCL_TX_MATRIX_ENABLE(u))) {
+		if (cel_u2f(q_row[0]) == 0 && cel_u2f(q_row[1]) == 0 && cel_u2f(q_row[2]) == 0)
+			ERR(v, CUBE_Q, "unit %u: cube map, but the matrix makes q constant", u);
+	} else if (arrays && known(v, array) && (reg(v, array) >> 4 & 0xf) < 4) {
+		ERR(v, CUBE_Q, "unit %u: cube map, but its coordinate array has no q", u);
+	}
+}
+
 /* Everything that only matters once a primitive is started. */
-static void check_draw_state(struct vctx *v)
+static void check_draw_state(struct vctx *v, bool arrays)
 {
 	bool zeta = reg_on(v, NV10TCL_DEPTH_TEST_ENABLE) || reg_on(v, NV10TCL_STENCIL_ENABLE);
 
@@ -630,6 +649,7 @@ static void check_draw_state(struct vctx *v)
 		if (gen && reg_on(v, NV10TCL_TX_ENABLE(u)) &&
 		    known(v, NV10TCL_TX_MATRIX_ENABLE(u)) && !reg(v, NV10TCL_TX_MATRIX_ENABLE(u)))
 			ERR(v, TEXGEN_NO_MATRIX, "unit %u generates coordinates without a matrix", u);
+		check_cube(v, u, arrays);
 	}
 	if (reg_on(v, NV10TCL_VERTEX_WEIGHT_ENABLE) && known(v, NV10TCL_MODELVIEW_MATRIX(1) + 60)) {
 		const uint32_t *row = &v->reg[(NV10TCL_MODELVIEW_MATRIX(1) + 48) / 4];
@@ -677,14 +697,12 @@ static void check_3d(struct vctx *v, uint32_t mthd, uint32_t val, int group)
 
 	switch (mthd) {
 	case NV10TCL_RT_FORMAT: {
-		uint32_t color = val & 0xf, depth = val & 0xf0, type = val & 0xf00;
+		uint32_t color = val & 0xf, type = val & 0xf00;
 
 		if ((type != NV10TCL_RT_FORMAT_TYPE_LINEAR &&
-		     type != NV10TCL_RT_FORMAT_TYPE_SWIZZLED) || depth > 0x10 || !color ||
-		    color > 0xa || val >> 12)
+		     type != NV10TCL_RT_FORMAT_TYPE_SWIZZLED) || !color || color > 0xa ||
+		    val & ~0xf0fu)
 			ERR(v, BAD_VALUE, "RT_FORMAT %#x is invalid", val);
-		else if ((color == NV10TCL_RT_FORMAT_COLOR_R5G6B5) != (depth == 0x10))
-			ERR(v, BAD_VALUE, "RT_FORMAT mixes 16-bit and 32-bit surfaces");
 		return;
 	}
 	case NV10TCL_RT_PITCH:
@@ -808,7 +826,7 @@ static void check_3d(struct vctx *v, uint32_t mthd, uint32_t val, int group)
 			if (v->begin)
 				ERR(v, BEGIN_END, "BEGIN inside BEGIN");
 			v->begin = mthd;
-			check_draw_state(v);
+			check_draw_state(v, mthd == NV10TCL_VERTEX_BUFFER_BEGIN_END);
 		} else {
 			if (v->begin != mthd)
 				ERR(v, BEGIN_END, "END without a matching BEGIN");
@@ -856,8 +874,17 @@ static void check_3d(struct vctx *v, uint32_t mthd, uint32_t val, int group)
 static void check_2d(struct vctx *v, uint32_t subc, uint32_t mthd, uint32_t val)
 {
 	switch (subc << 16 | mthd) {
+	case SUBCH_M2MF << 16 | NV03_M2MF_PITCH_IN:
+	case SUBCH_M2MF << 16 | NV03_M2MF_PITCH_OUT:
+		if (val > NV03_M2MF_PITCH_MAX)
+			ERR(v, BAD_VALUE, "M2MF pitch %u is over 32767", val);
+		return;
+	case SUBCH_M2MF << 16 | NV03_M2MF_LINE_LENGTH_IN:
+		if (val > NV03_M2MF_LINE_LENGTH_MAX)
+			ERR(v, BAD_VALUE, "M2MF_LINE_LENGTH_IN %#x is over 0x3fffff", val);
+		return;
 	case SUBCH_M2MF << 16 | NV03_M2MF_LINE_COUNT:
-		if (!val || val > 2047)
+		if (!val || val > NV03_M2MF_LINE_COUNT_MAX)
 			ERR(v, BAD_VALUE, "M2MF_LINE_COUNT %u is not in 1..2047", val);
 		return;
 	case SUBCH_GDI << 16 | NV04_GDI_OPERATION:

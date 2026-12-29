@@ -39,6 +39,7 @@ typedef struct cel_texture cel_texture;
 typedef struct cel_target cel_target;
 typedef struct cel_state cel_state;
 typedef struct cel_cmdbuf cel_cmdbuf;
+typedef struct cel_display cel_display;
 
 /* ================================================================ device */
 
@@ -58,12 +59,11 @@ typedef struct cel_device_desc {
 	/* Run cel_validate_pushbuf() on every submit and reject bad streams. */
 	bool validate;
 	/*
-	 * SW only. envytools' hardware-derived T&L model takes the w of a
-	 * weighted eye-space position from modelview 0 alone. Off (default), the
-	 * SW backend blends all four components, which is what extruding shadow
-	 * volumes with a w = 0 row in modelview 1 needs. On, it follows the
-	 * hardware model. See cel_mat4_shadow_extrude() for a matrix that works
-	 * either way.
+	 * SW only. NV11 takes the w of a weighted eye-space position from
+	 * modelview 0 alone (measured, see docs/hw-benchmarks-nv11.md). On, the
+	 * SW backend does the same. Off (default), it blends all four components,
+	 * which only extruding shadow volumes with a w = 0 row in modelview 1
+	 * needs. cel_mat4_shadow_extrude() makes a matrix that works either way.
 	 */
 	bool sw_eye_w_from_mv0;
 } cel_device_desc;
@@ -78,7 +78,8 @@ typedef struct cel_device_info {
 
 typedef struct cel_frame_stats {
 	uint64_t triangles;	/* submitted, before clipping and culling */
-	uint64_t pixels;	/* passed depth/stencil/alpha; SW backend only */
+	uint64_t fragments;	/* rasterised; SW backend only */
+	uint64_t pixels;	/* those that passed depth/stencil/alpha */
 	uint64_t pushbuf_bytes;
 	uint32_t draw_calls;
 	uint32_t submits;	/* cel_submit() and cel_flush() */
@@ -225,6 +226,50 @@ int cel_write_bmp(const char *path, uint32_t w, uint32_t h, const uint32_t *argb
 int cel_write_png(const char *path, uint32_t w, uint32_t h, const uint32_t *argb);
 /* Format from the extension: .ppm, .bmp or .png. Alpha is dropped. */
 int cel_target_screenshot(cel_target *target, const char *path);
+
+/* =============================================================== display */
+
+/*
+ * Fullscreen output on the monitor, double buffered, for the kernel backends:
+ *
+ *	cel_display_open(dev, 640, 480, CEL_FMT_X8R8G8B8, &disp);
+ *	while (running) {
+ *		cel_set_target(cb, cel_display_backbuffer(disp));
+ *		... draw, cel_submit(cb) ...
+ *		cel_display_present(disp, true);
+ *	}
+ *	cel_display_close(disp);
+ *
+ * On nv11drm 640x480, 800x600 and 1024x768 at 60 Hz always exist; the monitor's
+ * EDID may add more.
+ */
+typedef struct cel_display_info {
+	uint32_t width, height;
+	cel_format color;
+	uint32_t refresh_mhz;	/* nominal, in 1/1000 Hz */
+	bool monitor;		/* it answered over DDC; false: assumed to be there */
+	uint64_t presents;
+} cel_display_info;
+
+/*
+ * Set the mode. color is X8R8G8B8 or A8R8G8B8 (comes with a Z24S8 buffer) or
+ * R5G6B5 (Z16). -ENOENT: no such mode; -EACCES: another program has the display.
+ */
+int cel_display_open(cel_device *dev, uint32_t width, uint32_t height, cel_format color,
+		     cel_display **out);
+/*
+ * The target to draw the next frame to. It changes with every present; its
+ * contents are those of two frames ago, the depth buffer is the last frame's.
+ */
+cel_target *cel_display_backbuffer(cel_display *display);
+/*
+ * Wait for everything submitted, then show the back buffer: at the next vertical
+ * blank, or with vsync off right away, in the middle of the picture.
+ */
+int cel_display_present(cel_display *display, bool vsync);
+void cel_display_get_info(const cel_display *display, cel_display_info *info);
+/* Bring back what was on the screen before. Frees the display in any case. */
+int cel_display_close(cel_display *display);
 
 /* ==================================================== register combiners */
 
@@ -408,6 +453,14 @@ typedef struct cel_sampler {
 	cel_texgen texgen;
 	/* Apply CEL_MAT_TEXn. Forced on by texgen, which needs it on Celsius. */
 	bool matrix;
+	/*
+	 * NV11 looks cube maps up with (s, t, q) and never reads r. The library
+	 * hides that: it copies r to q in the texture matrix, and loads a matrix
+	 * that does only this if neither `matrix` nor `texgen` asks for one. Set
+	 * cube_q if the vertices supply (s, t, any, r) themselves, which saves the
+	 * transform.
+	 */
+	bool cube_q;
 } cel_sampler;
 
 typedef struct cel_stencil {
@@ -504,8 +557,9 @@ void cel_mat4_transform(float out[4], const cel_mat4 *m, const float v[4]);
  * the eye-space w stays 1. Use this one, with an infinite projection.
  *
  * cel_mat4_shadow_extrude_infinite() gives the point at infinity (P - L, 0).
- * It relies on the T&L unit blending w between the two modelviews, which
- * envytools' hardware model says NV11 does not do. [hw-test]
+ * It relies on the T&L unit blending w between the two modelviews, which NV11
+ * does not do: the far end keeps w = 1 and ends up in front of what it should
+ * reach behind. For the SW backend only.
  */
 void cel_mat4_shadow_extrude(cel_mat4 *out, const float light_pos[3], float distance);
 void cel_mat4_shadow_extrude_infinite(cel_mat4 *out, const float light_pos[3]);
@@ -733,6 +787,7 @@ typedef enum cel_issue_code {
 	CEL_ISSUE_LIGHT_GAP,		/* enabled lights are not contiguous */
 	CEL_ISSUE_TEXGEN_NO_MATRIX,	/* texgen without texture matrix */
 	CEL_ISSUE_COMBINER,
+	CEL_ISSUE_CUBE_Q,		/* cube map unit whose q is constant */
 	CEL_ISSUE_WEIGHTED_W,		/* warning: MV1 changes w, see above */
 } cel_issue_code;
 

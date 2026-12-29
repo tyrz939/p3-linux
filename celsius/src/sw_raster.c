@@ -383,7 +383,7 @@ static void sample_unit(struct sw_raster *r, uint32_t u, const struct triangle *
 	const struct plane *p = &tri->attr[SW_TEX0 + 4 * u];
 	int16_t (*reg)[SW_SPAN] = r->reg[NV10TCL_RC_SRC_TEXTURE0 + u];
 	const float s0 = at(&p[0], dx, dy), t0 = at(&p[1], dx, dy);
-	const float r0 = at(&p[2], dx, dy), q0 = at(&p[3], dx, dy);
+	const float q0 = at(&p[3], dx, dy);
 	const bool need_lod = t->min != t->mag;
 	const float tw = t->rect ? 1 : (float)t->w, th = t->rect ? 1 : (float)t->h;
 
@@ -412,17 +412,17 @@ static void sample_unit(struct sw_raster *r, uint32_t u, const struct triangle *
 		if (!mask[i])
 			continue;
 		if (t->cube) {
-			/* Only the direction matters, so q drops out. */
-			float d[3] = { s0 + p[0].dx * fi, t0 + p[1].dx * fi, r0 + p[2].dx * fi };
+			/* As on the real NV11, the third axis comes from q; r is not used. */
+			float d[3] = { s0 + p[0].dx * fi, t0 + p[1].dx * fi, q };
 			const uint8_t *face;
 			float ma;
 
 			face = cube_face(t, d, &s, &v, &ma);
 			if (need_lod) {
 				float gx = CEL_MAX(fabsf(p[0].dx),
-						   CEL_MAX(fabsf(p[1].dx), fabsf(p[2].dx)));
+						   CEL_MAX(fabsf(p[1].dx), fabsf(p[3].dx)));
 				float gy = CEL_MAX(fabsf(p[0].dy),
-						   CEL_MAX(fabsf(p[1].dy), fabsf(p[2].dy)));
+						   CEL_MAX(fabsf(p[1].dy), fabsf(p[3].dy)));
 
 				lod = log2f(CEL_MAX(gx, gy) * tw * 0.5f / ma + 1e-20f);
 			}
@@ -1055,6 +1055,7 @@ static void draw_span(struct sw_raster *r, const struct triangle *tri, int x, in
 	int32_t rgba[4][SW_SPAN];
 	span32 z, mask = { 0 };
 
+	r->fragments += (uint64_t)n;
 	/*
 	 * Depth past the far plane is cut per pixel. The slack absorbs rounding
 	 * at the end of an infinite projection, where z / w is exactly z_far.
@@ -1593,7 +1594,7 @@ const char *sw_raster_begin(struct sw_raster *r, const uint32_t *reg, const stru
 	r->depth_write = reg[NV10TCL_DEPTH_WRITE_ENABLE / 4];
 	r->depth_func = reg[NV10TCL_DEPTH_FUNC / 4];
 	r->stencil_on = reg[NV10TCL_STENCIL_ENABLE / 4] &&
-			(reg[NV10TCL_RT_FORMAT / 4] & 0xf0) == NV10TCL_RT_FORMAT_DEPTH_Z24S8;
+			!r->is_565;
 	r->stencil_wmask = reg[NV10TCL_STENCIL_MASK / 4] & 0xff;
 	r->stencil_func = reg[NV10TCL_STENCIL_FUNC_FUNC / 4];
 	r->stencil_ref = reg[NV10TCL_STENCIL_FUNC_REF / 4] & 0xff;

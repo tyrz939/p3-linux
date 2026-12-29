@@ -212,9 +212,47 @@ static const struct {
 	{ NV11_HANDLE_BLIT,	0x009f },
 };
 
-static u32 nv11_userd_rd32(struct nv11_device *nv, u32 chid, u32 reg)
+/* The last executed SET_REFERENCE, i.e. the fence. Safe at any time. */
+u32 nv11_channel_reference(struct nv11_device *nv)
 {
-	return nv_rd32(nv, NV_USERD(chid) + reg);
+	struct nv11_channel *ch = &nv->chan;
+	unsigned long flags;
+	u32 ref;
+
+	spin_lock_irqsave(&nv->hw_lock, flags);
+	if (ch->stopped || nv->halted)
+		ref = READ_ONCE(ch->snapshot[NV11_USERD_REFERENCE / 4]);
+	else
+		ref = nv_rd32(nv, NV_USERD(ch->chid) + NV11_USERD_REFERENCE);
+	spin_unlock_irqrestore(&nv->hw_lock, flags);
+	return ref;
+}
+
+/*
+ * Where the pusher is and how far it may go. USERD is no source for this: on
+ * real NV11 DMA_PUT is write-only there and reads as 0 (Bochs returns it). The
+ * live values are in CACHE1 while the channel is loaded and in RAMFC while it
+ * is not; a doorbell for an unloaded channel lands in RAMFC, too.
+ *
+ * With a single channel the only switch is the first load. PFIFO leaves the
+ * RAMFC copy alone then, so a race with it reads as "busy", never as "idle".
+ */
+void nv11_channel_get_put(struct nv11_device *nv, u32 *get, u32 *put)
+{
+	u32 chid = nv->chan.chid;
+
+	if (nv->chan.stopped) {
+		*put = READ_ONCE(nv->chan.snapshot[NV11_USERD_DMA_PUT / 4]);
+		*get = READ_ONCE(nv->chan.snapshot[NV11_USERD_DMA_GET / 4]);
+	} else if ((nv_rd32(nv, NV_PFIFO_CACHE1_PUSH1) & NV10_PFIFO_CHID_MASK) == chid) {
+		*put = nv_rd32(nv, NV_PFIFO_CACHE1_DMA_PUT);
+		*get = nv_rd32(nv, NV_PFIFO_CACHE1_DMA_GET);
+	} else {
+		u32 fc = NV_RAMFC_BASE + chid * NV_RAMFC_STRIDE;
+
+		*put = nv_ri32(nv, fc + NV10_RAMFC_DMA_PUT);
+		*get = nv_ri32(nv, fc + NV10_RAMFC_DMA_GET);
+	}
 }
 
 static void nv11_channel_del_objects(struct nv11_device *nv)
@@ -237,6 +275,9 @@ static int nv11_channel_add_objects(struct nv11_device *nv)
 	if (!ret)
 		ret = nv11_ramht_insert(nv, ch->chid, NV11_HANDLE_DMA_AGP, NV_RAMHT_ENGINE_SW,
 					nv11_dma_inst(nv, NV11_DOMAIN_AGP));
+	if (!ret)
+		ret = nv11_ramht_insert(nv, ch->chid, NV11_HANDLE_DMA_NOTIFY, NV_RAMHT_ENGINE_SW,
+					nv->dma_notify.node.start);
 
 	for (i = 0; !ret && i < ARRAY_SIZE(nv11_objects); i++) {
 		struct nv11_inst *obj = &ch->obj[i];
@@ -282,6 +323,7 @@ static void nv11_channel_start(struct nv11_device *nv, u32 offset, u32 push_inst
 
 	spin_lock_irqsave(&nv->hw_lock, flags);
 	nv_mask(nv, NV_PFIFO_MODE, BIT(chid), BIT(chid));
+	nv->chan.stopped = false;	/* USERD is a doorbell from here on */
 	spin_unlock_irqrestore(&nv->hw_lock, flags);
 }
 
@@ -296,10 +338,31 @@ static void nv11_channel_stop(struct nv11_device *nv)
 		NV_PFIFO_CACHE1_PULL1,
 	};
 	u32 chid = nv->chan.chid;
+	u32 *snap = nv->chan.snapshot;
 	unsigned long flags;
 	unsigned int i;
+	u32 get, put, ref;
+
+	if (nv->chan.stopped)
+		return;
+
+	/*
+	 * A client whose channel is stopped under it lives on until its next
+	 * fence wait fails. Take its doorbell away first: the next access
+	 * faults, waits for nv->lock and gets the snapshot.
+	 */
+	drm_vma_node_unmap(&nv->chan.userd->base.vma_node, nv->drm.anon_inode->i_mapping);
+
+	ref = nv11_channel_reference(nv);
+	nv11_channel_get_put(nv, &get, &put);
 
 	spin_lock_irqsave(&nv->hw_lock, flags);
+	memset(snap, 0, PAGE_SIZE);
+	snap[NV11_USERD_REFERENCE / 4] = ref;
+	snap[NV11_USERD_DMA_GET / 4] = get;
+	snap[NV11_USERD_DMA_PUT / 4] = put;
+	nv->chan.stopped = true;
+
 	nv_wr32(nv, NV_PFIFO_CACHES, 0);
 
 	if ((nv_rd32(nv, NV_PFIFO_CACHE1_PUSH1) & NV10_PFIFO_CHID_MASK) == chid) {
@@ -335,17 +398,16 @@ static void nv11_channel_stop(struct nv11_device *nv)
 	spin_unlock_irqrestore(&nv->hw_lock, flags);
 
 	nv11_ramfc_clear(nv, chid);
-	nv->chan.stopped = true;
 }
 
 /* Checked in the order commands travel, so none can slip past. nv->lock held. */
 static bool nv11_channel_idle(struct nv11_device *nv)
 {
-	u32 chid = nv->chan.chid;
+	u32 get = 0, put = 0;
 
-	return (nv->chan.stopped ||
-		nv11_userd_rd32(nv, chid, NV11_USERD_DMA_GET) ==
-		nv11_userd_rd32(nv, chid, NV11_USERD_DMA_PUT)) &&
+	if (!nv->chan.stopped)
+		nv11_channel_get_put(nv, &get, &put);
+	return get == put &&
 	       (nv_rd32(nv, NV_PFIFO_CACHE1_STATUS) & NV_PFIFO_CACHE1_STATUS_EMPTY) &&
 	       !nv_rd32(nv, NV_PGRAPH_STATUS);
 }
@@ -369,13 +431,13 @@ static bool nv11_channel_drain(struct nv11_device *nv)
 static void nv11_channel_report_hang(struct nv11_device *nv)
 {
 	u32 chid = nv->chan.chid;
+	u32 get, put;
 
+	nv11_channel_get_put(nv, &get, &put);
 	drm_err(&nv->drm,
 		"channel %u hung: get %08x put %08x ref %08x cache1 %08x pgraph %08x, resetting\n",
-		chid,
-		nv11_userd_rd32(nv, chid, NV11_USERD_DMA_GET),
-		nv11_userd_rd32(nv, chid, NV11_USERD_DMA_PUT),
-		nv11_userd_rd32(nv, chid, NV11_USERD_REFERENCE),
+		chid, get, put,
+		nv11_channel_reference(nv),
 		nv_rd32(nv, NV_PFIFO_CACHE1_STATUS),
 		nv_rd32(nv, NV_PGRAPH_STATUS));
 }
@@ -533,7 +595,6 @@ int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *
 	ch->push = push;	/* takes over the lookup reference */
 	ch->userd = userd;
 	ch->dead = false;
-	ch->stopped = false;
 	WRITE_ONCE(ch->gen, ch->gen + 1);
 	ch->active = true;
 	spin_unlock_irqrestore(&nv->hw_lock, flags);
@@ -627,7 +688,7 @@ int nv11_wait_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 		 * preempted past its deadline still sees a reached fence.
 		 */
 		ret = nv11_wait_broken(nv, gen);
-		args->reference = nv11_userd_rd32(nv, chid, NV11_USERD_REFERENCE);
+		args->reference = nv11_channel_reference(nv);
 		if (ret != -ENODEV && READ_ONCE(nv->chan.gen) == gen &&
 		    (s32)(args->reference - args->fence) >= 0) {
 			ret = 0;
@@ -649,7 +710,7 @@ int nv11_wait_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 		/* REFERENCE raises no interrupt, so poll with a growing period.
 		 * A NOTIFY method or an error interrupt ends the sleep early. */
 		ret = wait_event_interruptible_hrtimeout(nv->fence_wq,
-			(s32)(nv11_userd_rd32(nv, chid, NV11_USERD_REFERENCE) - args->fence) >= 0 ||
+			(s32)(nv11_channel_reference(nv) - args->fence) >= 0 ||
 			nv11_wait_broken(nv, gen),
 			ns_to_ktime(min_t(s64, left, poll_us * NSEC_PER_USEC)));
 		if (ret == -ERESTARTSYS)

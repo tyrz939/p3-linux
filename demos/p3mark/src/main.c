@@ -2,6 +2,7 @@
 /* Command line, frame loop, image sheet and report. */
 #include <errno.h>
 #include <getopt.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,8 @@
 
 #define STREAM_HALF	(3u << 20)
 #define NUM_SCENES	4u
+#define SHOW_MS		15000.0		/* per scene, on the monitor without --frames */
+#define METER_MS	250.0		/* between updates of the FPS on the overlay */
 
 static const struct pm_scene *const scenes[NUM_SCENES] = {
 	&pm_scene_water, &pm_scene_dot3, &pm_scene_chrome, &pm_scene_portal,
@@ -19,19 +22,23 @@ static const struct pm_scene *const scenes[NUM_SCENES] = {
 struct options {
 	uint32_t scene;		/* 0 = all */
 	cel_backend backend;
-	uint32_t w, h, frames;
+	uint32_t w, h, bpp;
+	uint32_t frames;	/* 0 = SHOW_MS, by the clock */
 	bool hud, validate, strict, sequence;
+	bool present, vsync, loop, profile;
 	const char *dump;
 };
 
 struct result {
 	bool ran;
+	uint32_t frames;
 	uint32_t passes, lights;
 	double load_ms, frame_ms, cpu_ms, fps;
 	struct pm_estimate est;
 	uint64_t allocs;
 	uint32_t *image;	/* first frame, for the sheet */
 	struct pm_pass_stat pass[PM_MAX_PASSES];
+	double pass_ms[PM_MAX_PASSES];	/* --profile: sum over the frames */
 };
 
 /* -------------------------------------------------- allocation counting */
@@ -70,6 +77,14 @@ void *__wrap_realloc(void *p, size_t n)
 
 /* ------------------------------------------------------------ utilities */
 
+static volatile sig_atomic_t quit;
+
+static void on_signal(int sig)
+{
+	(void)sig;
+	quit = 1;
+}
+
 static const char *backend_name(cel_backend b)
 {
 	return b == CEL_BACKEND_NV11DRM ? "nv11drm" : b == CEL_BACKEND_NOUVEAU ? "nouveau" : "sw";
@@ -81,10 +96,16 @@ static void usage(FILE *f)
 	      "  --scene 1|2|3|4|all             (all)\n"
 	      "  --backend sw|nv11drm|nouveau|auto  (auto, falls back to sw)\n"
 	      "  --width W --height H            (640x480)\n"
-	      "  --frames N                      frames per scene, 1/30 s apart (1)\n"
+	      "  --bpp 16|32                     R5G6B5 + Z16, without stencil, or A8R8G8B8 + Z24S8 (32)\n"
+	      "  --frames N                      frames per scene, 1/30 s apart\n"
+	      "                                  (1; with --present 15 s in real time)\n"
+	      "  --present                       show it on the monitor, as fast as it goes\n"
+	      "  --vsync                         --present, but only flip in the vertical blank\n"
+	      "  --loop                          --present, over and over until Ctrl-C\n"
 	      "  --hud / --no-hud                overlay (on)\n"
 	      "  --dump DIR                      write PNGs, a 2x2 sheet and report.txt\n"
 	      "  --sequence                      with --dump: also write every frame\n"
+	      "  --profile                       GPU time of every pass; drains the GPU between them\n"
 	      "  --validate                      check every pushbuffer, fail on any issue\n"
 	      "  --strict-hw                     sw backend: eye w from modelview 0, as on NV11\n",
 	      f);
@@ -104,24 +125,29 @@ static uint32_t number(const char *s, const char *what, uint32_t lo, uint32_t hi
 
 static struct options parse(int argc, char **argv)
 {
-	enum { SCENE = 256, BACKEND, WIDTH, HEIGHT, FRAMES, HUD, NO_HUD, DUMP, SEQUENCE, VALIDATE,
-	       STRICT, HELP };
+	enum { SCENE = 256, BACKEND, WIDTH, HEIGHT, BPP, FRAMES, PRESENT, VSYNC, LOOP, HUD, NO_HUD, DUMP, SEQUENCE, VALIDATE,
+	       STRICT, PROFILE, HELP };
 	static const struct option longopts[] = {
 		{ "scene", required_argument, NULL, SCENE },
 		{ "backend", required_argument, NULL, BACKEND },
 		{ "width", required_argument, NULL, WIDTH },
 		{ "height", required_argument, NULL, HEIGHT },
+		{ "bpp", required_argument, NULL, BPP },
 		{ "frames", required_argument, NULL, FRAMES },
+		{ "present", no_argument, NULL, PRESENT },
+		{ "vsync", no_argument, NULL, VSYNC },
+		{ "loop", no_argument, NULL, LOOP },
 		{ "hud", no_argument, NULL, HUD },
 		{ "no-hud", no_argument, NULL, NO_HUD },
 		{ "dump", required_argument, NULL, DUMP },
 		{ "sequence", no_argument, NULL, SEQUENCE },
 		{ "validate", no_argument, NULL, VALIDATE },
 		{ "strict-hw", no_argument, NULL, STRICT },
+		{ "profile", no_argument, NULL, PROFILE },
 		{ "help", no_argument, NULL, HELP },
 		{ NULL, 0, NULL, 0 },
 	};
-	struct options o = { .w = 640, .h = 480, .frames = 1, .hud = true };
+	struct options o = { .w = 640, .h = 480, .bpp = 32, .hud = true };
 	int c;
 
 	while ((c = getopt_long(argc, argv, "h", longopts, NULL)) != -1) {
@@ -148,8 +174,22 @@ static struct options parse(int argc, char **argv)
 		case HEIGHT:
 			o.h = number(optarg, "--height", 48, 2046) & ~1u;
 			break;
+		case BPP:
+			o.bpp = number(optarg, "--bpp", 16, 32);
+			if (o.bpp != 16 && o.bpp != 32)
+				goto bad;
+			break;
 		case FRAMES:
 			o.frames = number(optarg, "--frames", 1, 100000);
+			break;
+		case LOOP:
+			o.loop = o.present = true;
+			break;
+		case VSYNC:
+			o.vsync = o.present = true;
+			break;
+		case PRESENT:
+			o.present = true;
 			break;
 		case HUD:
 			o.hud = true;
@@ -169,6 +209,9 @@ static struct options parse(int argc, char **argv)
 		case STRICT:
 			o.strict = true;
 			break;
+		case PROFILE:
+			o.profile = true;
+			break;
 		case HELP:
 		case 'h':
 			usage(stdout);
@@ -177,8 +220,11 @@ static struct options parse(int argc, char **argv)
 			goto bad;
 		}
 	}
-	if (optind == argc)
+	if (optind == argc) {
+		if (!o.frames && !o.present)
+			o.frames = 1;
 		return o;
+	}
 bad:
 	usage(stderr);
 	exit(2);
@@ -262,6 +308,15 @@ static void frame_begin(struct pm_app *a, float t)
 	a->weighting = false;
 	cel_get_stats(a->dev, &st);
 	a->last_pixels = st.pixels;
+	a->last_fragments = st.fragments;
+}
+
+/* Show a->rt and move on to the other buffer. */
+static void present(struct pm_app *a, const struct options *o)
+{
+	if (cel_display_present(a->display, o->vsync))
+		pm_die(a, "present");
+	a->rt = cel_display_backbuffer(a->display);
 }
 
 static void run_scene(struct pm_app *a, const struct options *o, uint32_t index, struct result *r)
@@ -269,11 +324,13 @@ static void run_scene(struct pm_app *a, const struct options *o, uint32_t index,
 	const struct pm_scene *s = scenes[index];
 	const struct mark mark = scene_mark(a);
 	const float step = 1 / 30.0f;
-	double start = pm_now_ms(), fps = 0;
+	double start = pm_now_ms(), fps = 0, meter = 0;
+	uint32_t metered = 0;
 	uint64_t allocs = 0;
 	uint32_t *scratch = NULL;
 	void *priv;
 
+	*r = (struct result){ 0 };
 	if (o->dump) {
 		r->image = malloc((size_t)o->w * o->h * 4);
 		scratch = malloc((size_t)o->w * o->h * 4);
@@ -286,23 +343,34 @@ static void run_scene(struct pm_app *a, const struct options *o, uint32_t index,
 	r->load_ms = pm_now_ms() - start;
 
 	/* Frame -1 warms up caches and grows the command buffer; it is not counted. */
-	for (int64_t f = -1; f < (int64_t)o->frames; f++) {
-		double cpu;
+	for (int64_t f = -1; !quit || f < 1; f++) {
+		double cpu, now;
+		float at = 0;
 
+		if (f > 0)
+			at = o->frames ? (float)f * step : (float)(pm_now_ms() - start) / 1000;
+		if (o->frames ? f == (int64_t)o->frames : at * 1000 >= (float)SHOW_MS)
+			break;
 		if (f == 0) {
 			cel_wait_idle(a->dev);
-			start = pm_now_ms();
+			now = pm_now_ms();
+			fps = 1e3 / (now - start);	/* until there is something better */
+			start = meter = now;
 		}
-		frame_begin(a, s->hero_time + (f > 0 ? (float)f * step : 0));
+		if (f < 0)
+			start = pm_now_ms();
+		frame_begin(a, s->hero_time + at);
 		allocs = alloc_calls;
 		a->gpu_ms = 0;
 		cpu = pm_now_ms();
 		s->frame(a, priv);
 		/* The last flush doubles as the frame's only fence. */
-		if (o->hud)
+		if (o->hud || o->profile)
 			pm_flush(a);
 		else
 			pm_submit(a);
+		for (uint32_t k = 0; o->profile && f >= 0 && k < a->num_passes; k++)
+			r->pass_ms[k] += a->pass[k].gpu_ms;
 		if (f >= 0)
 			r->cpu_ms += pm_now_ms() - cpu - a->gpu_ms;
 		if (f == 0) {
@@ -314,13 +382,17 @@ static void run_scene(struct pm_app *a, const struct options *o, uint32_t index,
 		if (o->hud) {
 			pm_hud(a, s, index, f > 0 ? (uint32_t)f : 0, o->frames, fps);
 			pm_submit(a);
+		} else if (o->profile) {
+			pm_submit(a);
 		}
 		if (f >= 0)
 			r->allocs += alloc_calls - allocs;
 		if (o->dump && f >= 0 && (f == 0 || o->sequence)) {
 			uint32_t *px = f == 0 ? r->image : scratch;
-			double t = pm_now_ms();
+			double t;
 
+			cel_wait_idle(a->dev);	/* the GPU's time does count */
+			t = pm_now_ms();
 			if (cel_target_read_color(a->rt, px))
 				pm_die(a, "readback");
 			if (f == 0)
@@ -331,19 +403,38 @@ static void run_scene(struct pm_app *a, const struct options *o, uint32_t index,
 				snprintf(name, sizeof(name), "%s_%04u", s->file, (uint32_t)f);
 				write_png(o->dump, name, o->w, o->h, px);
 			}
-			start += pm_now_ms() - t;	/* file output is not rendering time */
+			t = pm_now_ms() - t;	/* file output is not rendering time */
+			start += t;
+			meter += t;
 		}
-		if (f >= 0)
-			fps = 1e3 * (double)(f + 1) / (pm_now_ms() - start);
+		if (a->display) {
+			allocs = alloc_calls;
+			present(a, o);
+			r->allocs += alloc_calls - allocs;
+		}
+		if (f < 0)
+			continue;
+		r->frames++;
+		now = pm_now_ms();
+		metered++;
+		if (!a->display) {
+			fps = 1e3 * r->frames / (now - start);
+		} else if (now - meter >= METER_MS) {
+			fps = 1e3 * metered / (now - meter);
+			meter = now;
+			metered = 0;
+		}
 	}
 	cel_wait_idle(a->dev);
-	r->frame_ms = (pm_now_ms() - start) / o->frames;
-	r->cpu_ms /= o->frames;
+	r->frame_ms = (pm_now_ms() - start) / r->frames;
+	r->cpu_ms /= r->frames;
 	r->fps = 1e3 / r->frame_ms;
 	r->ran = true;
 	printf("  %u tris, %u draws, %u passes, %.0f KB pushbuffer, %.1f ms/frame (%s)\n", r->est.tris,
 	       r->est.draws, r->passes, r->est.push / 1024, r->frame_ms,
 	       backend_name(a->info.backend));
+	if (a->display)
+		printf("  %u frames shown, %.1f FPS\n", r->frames, r->fps);
 	free(scratch);
 	scene_release(a, mark);
 }
@@ -368,12 +459,26 @@ static uint32_t score(const struct result *r, bool hw)
 static void report(FILE *f, const struct pm_app *a, const struct options *o, const struct result *r)
 {
 	const bool hw = a->info.backend != CEL_BACKEND_SW;
+	char mode[40];
 
 	fprintf(f, "P3MARK 2001 // NV11 CELSIUS\n\n");
 	fprintf(f, "backend      %s%s\n", backend_name(a->info.backend),
 		hw ? "" : o->strict ? " (reference, strict NV11 vertex weighting)" : " (reference)");
-	fprintf(f, "mode         %ux%ux32 Z24S8, %u frame%s per scene, overlay %s\n", o->w, o->h,
-		o->frames, o->frames > 1 ? "s" : "", o->hud ? "on" : "off");
+	pm_mode_name(a, mode, sizeof(mode));
+	fprintf(f, "mode         %s, ", mode);
+	if (o->frames)
+		fprintf(f, "%u frame%s", o->frames, o->frames > 1 ? "s" : "");
+	else
+		fprintf(f, "%.0f s", SHOW_MS / 1000);
+	fprintf(f, " per scene, overlay %s\n", o->hud ? "on" : "off");
+	if (a->display) {
+		cel_display_info d;
+
+		cel_display_get_info(a->display, &d);
+		fprintf(f, "monitor      %ux%u at %.2f Hz, vsync %s, %llu frames shown\n", d.width,
+			d.height, d.refresh_mhz / 1e3, o->vsync ? "on" : "off",
+			(unsigned long long)d.presents);
+	}
 	if (o->validate)
 		fprintf(f, "validation   %llu pushbuffers checked, %u errors or warnings\n",
 			(unsigned long long)a->streams_checked, a->issues);
@@ -401,26 +506,41 @@ static void report(FILE *f, const struct pm_app *a, const struct options *o, con
 		   "machine, submitting and rasterising excluded.\n");
 	if (!hw)
 		fprintf(f,
-"\nEstimated numbers come from a cost model of a GeForce2 MX with 64-bit DDR memory\n"
-"(2.66 GB/s at 65 %% efficiency), 350 Mpixel/s, 20 Mvertex/s falling with the lights\n"
-"of each draw, and AGP 4x at 60 %%. The slowest of the four sets the time of a pass;\n"
-"passes add up. Pixels are those the reference rasteriser wrote. Fragments that fail\n"
-"the depth or alpha test still cost fill rate and depth or texture reads on the card,\n"
-"but are not counted, nor is CPU time: treat the results as upper bounds until the\n"
-"demo has run on the real one.\n");
+"\nEstimated numbers come from a cost model fitted to a GeForce2 MX400: 1.6 GB/s of memory\n"
+"traffic or 364 Mfragment/s (187 blended at 32 bpp), whichever is slower, plus 36 ns per\n"
+"vertex and what its lights cost or 45 ns of setup per triangle, and at least 683 MB/s\n"
+"worth of AGP transfers. It meets the measured time of a pass to about 14 %% (rms). CPU\n"
+"time is not included.\n");
 
+	for (uint32_t i = 0; i < NUM_SCENES && hw && o->profile; i++) {
+		double sum = 0;
+
+		if (!r[i].ran)
+			continue;
+		fprintf(f, "\n%-28s %7s %7s %6s %6s %7s %7s\n", scenes[i]->title, "tris", "verts", "draws",
+			"lights", "push KB", "GPU ms");
+		for (uint32_t k = 0; k < r[i].passes; k++) {
+			const struct pm_pass_stat *p = &r[i].pass[k];
+			const double ms = r[i].pass_ms[k] / r[i].frames;
+
+			sum += ms;
+			fprintf(f, "  %-26s %7u %7u %6u %6u %7.1f %7.2f\n", p->name, p->tris, p->verts,
+				p->draws, p->lights, p->push_bytes / 1024, ms);
+		}
+		fprintf(f, "  %-26s %44.2f\n", "sum", sum);
+	}
 	for (uint32_t i = 0; i < NUM_SCENES; i++) {
 		if (!r[i].ran || hw)
 			continue;
-		fprintf(f, "\n%-28s %8s %7s %6s %7s %7s %7s %7s %7s %6s\n", scenes[i]->title, "pixels",
+		fprintf(f, "\n%-28s %8s %8s %7s %6s %7s %7s %7s %7s %7s %6s\n", scenes[i]->title, "fragm.", "pixels",
 			"verts", "lights", "push KB", "AGP KB", "vtx MB", "blit MB", "bus MB", "ms");
 		for (uint32_t k = 0; k < r[i].passes; k++) {
 			const struct pm_pass_stat *p = &r[i].pass[k];
 			enum pm_limit limit;
 			double ms = pm_pass_ms(a, p, &limit);
 
-			fprintf(f, "  %-26s %8.0f %7u %6u %7.1f %7.1f %7.2f %7.2f %7.2f %6.2f %s\n",
-				p->name, p->pixels, p->verts, p->lights, p->push_bytes / 1024,
+			fprintf(f, "  %-26s %8.0f %8.0f %7u %6u %7.1f %7.1f %7.2f %7.2f %7.2f %6.2f %s\n",
+				p->name, p->fragments, p->pixels, p->verts, p->lights, p->push_bytes / 1024,
 				p->agp_vtx / 1024, p->vram_vtx / 1e6, p->blit_bytes / 1e6,
 				(p->pixel_bytes + p->blit_bytes + p->vram_vtx) / 1e6, ms,
 				pm_limit_name[limit]);
@@ -462,6 +582,7 @@ int main(int argc, char **argv)
 	static struct result result[NUM_SCENES];
 	struct pm_app *a = &app;
 	uint64_t allocs = 0;
+	char mode[40];
 	int err;
 
 	err = cel_device_open(&desc, &a->dev);
@@ -477,23 +598,44 @@ int main(int argc, char **argv)
 	a->aspect = (float)o.w / (float)o.h;
 	a->lowres = o.w < 320;
 	a->validate = o.validate;
-	printf("P3MARK 2001 // NV11 CELSIUS  [%s, %ux%ux32 Z24S8]\n", backend_name(a->info.backend),
-	       o.w, o.h);
+	a->profile = o.profile;
+	a->bpp = o.bpp;
+	pm_mode_name(a, mode, sizeof(mode));
+	printf("P3MARK 2001 // NV11 CELSIUS  [%s, %s]\n", backend_name(a->info.backend), mode);
 	if (cel_cmdbuf_create(a->dev, &a->cb))
 		pm_die(a, "command buffer");
-	a->rt = pm_target(a, &(cel_target_desc){ o.w, o.h, CEL_FMT_A8R8G8B8, CEL_FMT_Z24S8 });
+	if (o.present) {
+		/* Let the frame finish and put the console back. */
+		const struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
+
+		sigaction(SIGINT, &sa, NULL);
+		sigaction(SIGTERM, &sa, NULL);
+		if (cel_display_open(a->dev, o.w, o.h, o.bpp == 16 ? CEL_FMT_R5G6B5 : CEL_FMT_A8R8G8B8,
+				     &a->display))
+			pm_die(a, "display");
+		a->rt = cel_display_backbuffer(a->display);
+	} else {
+		a->rt = pm_target(a, &(cel_target_desc){
+			o.w, o.h, o.bpp == 16 ? CEL_FMT_R5G6B5 : CEL_FMT_A8R8G8B8,
+			o.bpp == 16 ? CEL_FMT_Z16 : CEL_FMT_Z24S8 });
+	}
 	a->stream = pm_buffer(a, 2 * STREAM_HALF, CEL_BUF_AGP);
 	a->stream_map = cel_buffer_map(a->stream);
-	a->norm_cube = pm_norm_cube(a);
 	a->glow = pm_glow(a, 64, 2.2f);
 	a->star = pm_star(a, 128);
 	pm_hud_init(a);
 	if (o.dump)
 		make_dirs(o.dump);
 
-	for (uint32_t i = 0; i < NUM_SCENES; i++)
-		if (!o.scene || o.scene == i + 1)
+	do {
+		for (uint32_t i = 0; i < NUM_SCENES && !quit; i++) {
+			if (o.scene && o.scene != i + 1)
+				continue;
+			free(result[i].image);
+			allocs += result[i].allocs;
 			run_scene(a, &o, i, &result[i]);
+		}
+	} while (o.loop && !quit);
 
 	putchar('\n');
 	report(stdout, a, &o, result);
@@ -501,7 +643,7 @@ int main(int argc, char **argv)
 		char path[600];
 		FILE *f;
 
-		if (!o.scene)
+		if (!o.scene && result[NUM_SCENES - 1].ran)
 			write_sheet(&o, result);
 		snprintf(path, sizeof(path), "%s/report.txt", o.dump);
 		f = fopen(path, "w");
@@ -518,6 +660,8 @@ int main(int argc, char **argv)
 		free(result[i].image);
 	}
 	scene_release(a, (struct mark){ 0 });
+	if (cel_display_close(a->display))
+		fprintf(stderr, "p3mark: %s\n", cel_last_error(a->dev));
 	cel_cmdbuf_destroy(a->cb);
 	cel_device_close(a->dev);
 	if (a->issues || allocs) {

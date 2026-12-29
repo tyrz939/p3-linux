@@ -111,6 +111,7 @@
 #define   NV_PFB_CFG0_WIDTH_64			0
 #define   NV_PFB_CFG0_WIDTH_128			1
 #define   NV_PFB_CFG0_WIDTH_32			2
+#define NV_PFB_CFG1				0x100204
 #define NV_PFB_CSTATUS				0x10020c
 #define   NV_PFB_CSTATUS_SIZE			0xff000000
 #define NV_PFB_TILE(i)				(0x100240 + (i) * 0x10)
@@ -126,6 +127,7 @@
 /* --------------------------------------------------------------- PEXTDEV */
 #define NV_PEXTDEV_BOOT_0			0x101000
 #define   NV_PEXTDEV_BOOT_0_RAM_WIDTH_128	BIT(4)	/* dispnv04/arb.c */
+#define   NV_PEXTDEV_BOOT_0_CRYSTAL_14318	BIT(6)	/* else 13.5 MHz */
 
 /* ---------------------------------------------------------------- PGRAPH */
 #define NV_PGRAPH_DEBUG_0			0x400080
@@ -164,10 +166,99 @@
 
 /* ----------------------------------------------------------------- PCRTC */
 #define NV_PCRTC_INTR_0(head)			(0x600100 + (head) * 0x2000)
+#define   NV_PCRTC_INTR_VBLANK			BIT(0)
 #define NV_PCRTC_INTR_EN_0(head)		(0x600140 + (head) * 0x2000)
 
+/*
+ * Display registers of head 0, the one wired to the VGA connector. Head 1 has
+ * its own copy 0x2000 higher; this driver leaves it exactly as it found it.
+ */
+#define NV_PCRTC_START				0x600800	/* byte offset in VRAM */
+#define NV_PCRTC_CONFIG				0x600804
+#define   NV_PCRTC_CONFIG_START_HSYNC		2	/* START is latched every line */
+#define NV_PCRTC_RASTER				0x600808	/* measured on rev b2 */
+#define   NV_PCRTC_RASTER_LINE			0x000007ff
+#define   NV_PCRTC_RASTER_VBLANK		BIT(16)
+#define NV_PCRTC_CURSOR_CONFIG			0x600810
+#define   NV_PCRTC_CURSOR_CONFIG_NV11		0x04011100	/* 64x64, PNVM, 32 bpp */
+#define NV_PCRTC_830				0x600830
+#define NV_PCRTC_834				0x600834
+#define NV_PCRTC_ENGINE_CTRL			0x600860
+#define   NV_PCRTC_ENGINE_CTRL_I2C		BIT(4)
+
+/* ------------------------------------------- VGA registers through BAR0 */
+#define NV_PRMVIO_MISC_WR			0x0c03c2
+#define NV_PRMVIO_SRX				0x0c03c4
+#define NV_PRMVIO_SR				0x0c03c5
+#define NV_PRMVIO_MISC_RD			0x0c03cc
+#define NV_PRMVIO_GRX				0x0c03ce
+#define NV_PRMVIO_GR				0x0c03cf
+#define NV_PRMCIO_ARX				0x6013c0	/* also the write port */
+#define NV_PRMCIO_AR_RD				0x6013c1
+#define NV_PRMCIO_CRX(head)			(0x6013d4 + (head) * 0x2000)
+#define NV_PRMCIO_CR(head)			(0x6013d5 + (head) * 0x2000)
+#define NV_PRMCIO_INP0				0x6013da	/* read resets the AR flip-flop */
+#define NV_PRMDIO_PIXEL_MASK			0x6813c6
+#define NV_PRMDIO_READ_ADDR			0x6813c7
+#define NV_PRMDIO_WRITE_ADDR			0x6813c8
+#define NV_PRMDIO_DATA				0x6813c9
+
+/* Extended CRTC registers, names from dispnv04/nvreg.h */
+#define NV_CR_RPC0				0x19	/* 7:5 pitch 10:8 */
+#define NV_CR_RPC1				0x1a	/* 7:6 sync off, 2 "large" */
+#define NV_CR_FF				0x1b	/* fifo burst */
+#define NV_CR_ENH				0x1c
+#define NV_CR_LOCK				0x1f
+#define   NV_CR_LOCK_UNLOCK			0x57
+#define   NV_CR_LOCK_LOCK			0x99
+#define NV_CR_FFLWM				0x20	/* fifo low watermark */
+#define NV_CR_LSR				0x25
+#define NV_CR_PIXEL				0x28	/* 0 VGA, 2 16 bpp, 3 32 bpp */
+#define NV_CR_HEB				0x2d
+#define NV_CR_OWNER_COMMIT			0x2e
+#define NV_CR_ILACE				0x39
+#define NV_CR_SCRATCH3				0x3b
+#define NV_CR_SCRATCH4				0x3c
+#define NV_CR_DDC_SENSE				0x3e
+#define NV_CR_DDC_DRIVE				0x3f
+#define NV_CR_EBR				0x41
+#define NV_CR_OWNER				0x44
+#define NV_CR_CSB				0x45
+#define NV_CR_4B				0x4b
+#define NV_CR_TVOUT_LATENCY			0x52
+
+/* --------------------------------------------------------------- PRAMDAC */
+#define NV_PRAMDAC_CURSYNC			0x680404
+#define NV_PRAMDAC_NVPLL			0x680500
+#define NV_PRAMDAC_MPLL				0x680504
+#define NV_PRAMDAC_VPLL1			0x680508
+#define NV_PRAMDAC_PLL_SELECT			0x68050c
+#define   NV_PRAMDAC_PLL_SELECT_PROG		0x00000500	/* MPLL and NVPLL */
+#define   NV_PRAMDAC_PLL_SELECT_VPLL1		0x10000200
+#define   NV_PRAMDAC_PLL_SELECT_TV		0x001f0000
+#define NV_PRAMDAC_VPLL2			0x680520
+#define NV_PRAMDAC_SEL_CLK			0x680524
+#define NV_PRAMDAC_GENERAL_CONTROL		0x680600
+#define   NV_PRAMDAC_GENERAL_PIXMIX_ON		0x00000030
+#define   NV_PRAMDAC_GENERAL_VGA_STATE_SEL	0x00000100
+#define   NV_PRAMDAC_GENERAL_ALT_MODE		0x00001000	/* 565, not 555 */
+#define   NV_PRAMDAC_GENERAL_BPC_8		0x00100000
+#define   NV_PRAMDAC_GENERAL_PIPE_LONG		0x20000000
+#define NV_PRAMDAC_TEST_CONTROL			0x680608
+#define   NV_PRAMDAC_TEST_CONTROL_RUN		0xf0000000
+#define NV_PRAMDAC_TV_SETUP			0x680700
+#define NV_PRAMDAC_FP_TG_CONTROL		0x680848
+#define   NV_PRAMDAC_FP_TG_ON			0x10000011
+#define   NV_PRAMDAC_FP_TG_OFF			0x20000022
+
+/*
+ * The four VGA planes live interleaved in the first 256 KiB of VRAM: plane p,
+ * offset o is byte 4 * o + p. Never handed out, so text and font survive.
+ */
+#define NV11_VGA_PLANES_SIZE			0x040000
+
 /* -------------------------------------------- PRAMIN (top 512 KiB of VRAM) */
-#define NV_PRAMIN				0x700000
+#define NV_PRAMIN				0x700000	/* backwards, by 16-byte units */
 #define NV_PRAMIN_SIZE				0x080000
 #define NV_RAMHT_BASE				0x010000	/* below: VBIOS image */
 #define NV_RAMHT_SIZE				0x008000

@@ -71,6 +71,7 @@ struct cel_cmdbuf {
 	float near, far;
 
 	cel_mat4 mat[5];
+	enum cel_tx_form tx_form[2];	/* as last emitted */
 	cel_mat4 planes[2];
 	bool weighting;
 
@@ -350,6 +351,7 @@ void cel_emit_init(struct cel_stream *s)
 	cs_set(s, SUBCH_GDI, NV04_GDI_SET_SURFACE, NV11_HANDLE_SURF2D);
 	cs_set(s, SUBCH_GDI, NV04_GDI_MONO_FORMAT, NV04_2D_MONO_FORMAT_LE);
 	cs_set(s, SUBCH_BLIT, NV15_BLIT_SET_SURFACE, NV11_HANDLE_SURF2D);
+	cs_set(s, SUBCH_M2MF, NV03_M2MF_DMA_NOTIFY, NV11_HANDLE_DMA_NOTIFY);
 
 	cs_mthd(s, SUBCH_3D, NV10TCL_DMA_TEXTURE0, 3);
 	cs_out(s, NV11_HANDLE_DMA_VRAM);
@@ -590,13 +592,13 @@ static void emit_target(cel_cmdbuf *cb)
 
 	switch (t->desc.color) {
 	case CEL_FMT_A8R8G8B8:
-		format |= NV10TCL_RT_FORMAT_COLOR_A8R8G8B8 | NV10TCL_RT_FORMAT_DEPTH_Z24S8;
+		format |= NV10TCL_RT_FORMAT_COLOR_A8R8G8B8;
 		break;
 	case CEL_FMT_X8R8G8B8:
-		format |= NV10TCL_RT_FORMAT_COLOR_X8R8G8B8 | NV10TCL_RT_FORMAT_DEPTH_Z24S8;
+		format |= NV10TCL_RT_FORMAT_COLOR_X8R8G8B8;
 		break;
 	default:
-		format |= NV10TCL_RT_FORMAT_COLOR_R5G6B5 | NV10TCL_RT_FORMAT_DEPTH_Z16;
+		format |= NV10TCL_RT_FORMAT_COLOR_R5G6B5;
 	}
 	rt = (struct rt_regs){
 		.format = format,
@@ -694,6 +696,18 @@ static void emit_matrix(cel_cmdbuf *cb, uint32_t mthd, const cel_mat4 *m)
 {
 	cs_mthd(&cb->s, SUBCH_3D, mthd, 16);
 	cs_outfv(&cb->s, m->m, 16);
+}
+
+static void emit_tex_matrix(cel_cmdbuf *cb, uint32_t u, enum cel_tx_form form)
+{
+	cel_mat4 m = cb->mat[CEL_MAT_TEX0 + u];
+
+	if (form == CEL_TX_CUBE)
+		cel_mat4_identity(&m);
+	if (form != CEL_TX_USER)
+		memcpy(&m.m[12], &m.m[8], 4 * sizeof(*m.m));
+	emit_matrix(cb, NV10TCL_TX_MATRIX(u), &m);
+	cb->tx_form[u] = form;
 }
 
 static void normalize3(float v[3])
@@ -986,8 +1000,11 @@ static bool flush_draw(cel_cmdbuf *cb, bool arrays)
 		emit_projection(cb);
 	}
 	for (uint32_t u = 0; u < 2; u++) {
-		if (dirty & (uint32_t)DIRTY_TEX0 << u)
-			emit_matrix(cb, NV10TCL_TX_MATRIX(u), &cb->mat[CEL_MAT_TEX0 + u]);
+		enum cel_tx_form form = cb->state.tx_matrix[u] ? cb->state.tx_form[u] :
+								 cb->tx_form[u];
+
+		if (dirty & (uint32_t)DIRTY_TEX0 << u || form != cb->tx_form[u])
+			emit_tex_matrix(cb, u, form);
 		if (dirty & (uint32_t)DIRTY_PLANES0 << u)
 			emit_matrix(cb, NV10TCL_TX_GEN_COEFF(u, 0), &cb->planes[u]);
 		if (dirty & DIRTY_TEX_ADDR && cb->state.tex[u]) {
@@ -1331,12 +1348,34 @@ void cel_blit(cel_cmdbuf *cb, cel_target *dst, int dx, int dy, cel_target *src, 
 	cs_out(s, (uint32_t)h << 16 | (uint32_t)w);
 }
 
+/* One transfer within the limits of the class. */
+static bool emit_m2mf(cel_cmdbuf *cb, cel_buffer *dst, uint32_t dst_offset, uint32_t dst_pitch,
+		      cel_buffer *src, uint32_t src_offset, uint32_t src_pitch,
+		      uint32_t line_bytes, uint32_t lines)
+{
+	struct cel_stream *s = &cb->s;
+
+	if (!begin_2d(cb))
+		return false;
+	cs_mthd(s, SUBCH_M2MF, NV03_M2MF_DMA_IN, 2);
+	cs_out(s, cel_dma_handle(src->domain));
+	cs_out(s, cel_dma_handle(dst->domain));
+	cs_mthd(s, SUBCH_M2MF, NV03_M2MF_OFFSET_IN, 8);
+	cs_addr(s, src, src_offset, false);
+	cs_addr(s, dst, dst_offset, true);
+	cs_out(s, src_pitch);
+	cs_out(s, dst_pitch);
+	cs_out(s, line_bytes);
+	cs_out(s, lines);
+	cs_out(s, NV03_M2MF_FORMAT_BYTES);
+	cs_out(s, 0);
+	return true;
+}
+
 void cel_copy(cel_cmdbuf *cb, cel_buffer *dst, uint32_t dst_offset, uint32_t dst_pitch,
 	      cel_buffer *src, uint32_t src_offset, uint32_t src_pitch, uint32_t line_bytes,
 	      uint32_t lines)
 {
-	struct cel_stream *s = &cb->s;
-
 	if (!line_bytes || !lines)
 		return;
 	if (dst_offset + (uint64_t)dst_pitch * (lines - 1) + line_bytes > dst->size ||
@@ -1344,25 +1383,28 @@ void cel_copy(cel_cmdbuf *cb, cel_buffer *dst, uint32_t dst_offset, uint32_t dst
 		fail(cb, -EINVAL, "copy leaves its buffer");
 		return;
 	}
-	while (lines) {
-		uint32_t n = CEL_MIN(lines, 2047u);
+	if (line_bytes <= NV03_M2MF_LINE_LENGTH_MAX && src_pitch <= NV03_M2MF_PITCH_MAX &&
+	    dst_pitch <= NV03_M2MF_PITCH_MAX) {
+		while (lines) {
+			uint32_t n = CEL_MIN(lines, NV03_M2MF_LINE_COUNT_MAX);
 
-		if (!begin_2d(cb))
-			return;
-		cs_mthd(s, SUBCH_M2MF, NV03_M2MF_DMA_IN, 2);
-		cs_out(s, cel_dma_handle(src->domain));
-		cs_out(s, cel_dma_handle(dst->domain));
-		cs_mthd(s, SUBCH_M2MF, NV03_M2MF_OFFSET_IN, 8);
-		cs_addr(s, src, src_offset, false);
-		cs_addr(s, dst, dst_offset, true);
-		cs_out(s, src_pitch);
-		cs_out(s, dst_pitch);
-		cs_out(s, line_bytes);
-		cs_out(s, n);
-		cs_out(s, NV03_M2MF_FORMAT_BYTES);
-		cs_out(s, 0);
-		src_offset += n * src_pitch;
-		dst_offset += n * dst_pitch;
-		lines -= n;
+			if (!emit_m2mf(cb, dst, dst_offset, dst_pitch, src, src_offset, src_pitch,
+				       line_bytes, n))
+				return;
+			src_offset += n * src_pitch;
+			dst_offset += n * dst_pitch;
+			lines -= n;
+		}
+		return;
+	}
+	/* Too wide for the pitch registers: single lines, which need no pitch. */
+	for (; lines; lines--) {
+		for (uint32_t at = 0, n; at < line_bytes; at += n) {
+			n = CEL_MIN(line_bytes - at, NV03_M2MF_LINE_LENGTH_MAX & ~63u);
+			if (!emit_m2mf(cb, dst, dst_offset + at, 0, src, src_offset + at, 0, n, 1))
+				return;
+		}
+		src_offset += src_pitch;
+		dst_offset += dst_pitch;
 	}
 }

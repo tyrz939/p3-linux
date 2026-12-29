@@ -187,10 +187,11 @@ static int sw_check(cel_device *dev)
 static int sw_submit(cel_device *dev, const struct cel_stream *s, uint32_t fence)
 {
 	struct sw_device *sw = dev->priv;
-	uint64_t pixels = sw->gpu.raster.pixels;
+	uint64_t pixels = sw->gpu.raster.pixels, fragments = sw->gpu.raster.fragments;
 	int err = cel_ring_submit(&sw->ring, s->dw, s->n, fence);
 
 	dev->stats.pixels += sw->gpu.raster.pixels - pixels;
+	dev->stats.fragments += sw->gpu.raster.fragments - fragments;
 	return sw->gpu.fault[0] ? sw_check(dev) : err;
 }
 

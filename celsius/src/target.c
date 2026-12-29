@@ -4,13 +4,17 @@
 
 #include "internal.h"
 
-/* Tile regions take {1,3,5,7} * 2^n * 256 bytes, at most 0xe000. */
+/*
+ * Tile regions take {1,3,5,7} * 2^n * 256 bytes, at most 0xe000. Odd multiples of 256
+ * are left out: with 1280 or 1792 bytes a 16-bit frame took 1.05 to 1.35 times as long
+ * as with any of 1536, 2048, 2560 and 4096 (P3Mark on an NV11 rev b2).
+ */
 uint32_t cel_tile_pitch(uint32_t bytes)
 {
 	uint32_t best = 0;
 
 	for (uint32_t odd = 1; odd <= 7; odd += 2) {
-		uint32_t p = odd * 256;
+		uint32_t p = odd * 512;
 
 		while (p < bytes)
 			p *= 2;
@@ -20,7 +24,8 @@ uint32_t cel_tile_pitch(uint32_t bytes)
 	return best;
 }
 
-int cel_target_create(cel_device *dev, const cel_target_desc *desc, cel_target **out)
+int cel_target_create_sharing(cel_device *dev, const cel_target_desc *desc, cel_buffer *zeta,
+			      cel_target **out)
 {
 	struct cel_buffer_hint hint = { 0 };
 	cel_target *t;
@@ -50,7 +55,10 @@ int cel_target_create(cel_device *dev, const cel_target_desc *desc, cel_target *
 	hint.cpp = cpp;
 	err = cel_buffer_create_hinted(dev, (size_t)t->color_pitch * desc->height,
 				       CEL_BUF_VRAM_LOW, &hint, &t->color);
-	if (!err && desc->depth != CEL_FMT_NONE) {
+	if (zeta) {
+		t->zeta = zeta;
+		t->borrowed_zeta = true;
+	} else if (!err && desc->depth != CEL_FMT_NONE) {
 		hint.zeta = true;
 		err = cel_buffer_create_hinted(dev, (size_t)t->zeta_pitch * desc->height,
 					       CEL_BUF_VRAM_HIGH, &hint, &t->zeta);
@@ -63,12 +71,18 @@ int cel_target_create(cel_device *dev, const cel_target_desc *desc, cel_target *
 	return 0;
 }
 
+int cel_target_create(cel_device *dev, const cel_target_desc *desc, cel_target **out)
+{
+	return cel_target_create_sharing(dev, desc, NULL, out);
+}
+
 void cel_target_destroy(cel_target *t)
 {
 	if (!t)
 		return;
 	cel_buffer_destroy(t->color);
-	cel_buffer_destroy(t->zeta);
+	if (!t->borrowed_zeta)
+		cel_buffer_destroy(t->zeta);
 	free(t);
 }
 

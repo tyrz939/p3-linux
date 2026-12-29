@@ -79,7 +79,7 @@ void pm_tri(struct pm_mesh *m, uint32_t a, uint32_t b, uint32_t c)
 		push(m, t[k]);
 }
 
-/* One column of blocks at a time, so that the row above is still cached. */
+/* One column of blocks at a time, so that the row before is still cached. */
 static void grid_strips(struct pm_mesh *m, uint32_t base, uint32_t du, uint32_t nu, uint32_t dv,
 			uint32_t nv, uint32_t width, bool flip)
 {
@@ -90,7 +90,11 @@ static void grid_strips(struct pm_mesh *m, uint32_t base, uint32_t du, uint32_t 
 	for (uint32_t i0 = 0; i0 < nu; i0 += width) {
 		uint32_t w = nu - i0 < width ? nu - i0 : width;
 
-		for (uint32_t j = 0; j < nv; j++) {
+		/*
+		 * Downwards: a strip then names the row it shares with the one before
+		 * first in every pair, just before new vertices push it out of the cache.
+		 */
+		for (uint32_t j = nv; j-- > 0; ) {
 			for (uint32_t i = 0; i <= w; i++) {
 				idx[i * 2 + 1] = base + (i0 + i) * du + j * dv;
 				idx[i * 2] = idx[i * 2 + 1] + dv;
@@ -568,6 +572,14 @@ void pm_draw(struct pm_app *a, const struct pm_gmesh *g, uint32_t mask)
 {
 	pm_bind_mesh(a, g, mask);
 	pm_draw_bound(a, g);
+}
+
+void pm_draw_chunk(struct pm_app *a, const struct pm_gmesh *g, uint32_t k)
+{
+	const struct pm_chunk *c = &g->chunk[k];
+
+	cel_draw_idx16(a->cb, g->prim, &g->idx[c->first], c->count);
+	pm_count_draw(a, c->tris, c->xf, c->count);
 }
 
 void pm_draw_visible(struct pm_app *a, const struct pm_gmesh *g, const uint8_t *visible)

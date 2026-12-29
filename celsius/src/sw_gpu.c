@@ -195,6 +195,16 @@ static void m2mf_copy(struct sw_gpu *g)
 	uint32_t src_pitch = m[NV03_M2MF_PITCH_IN / 4], dst_pitch = m[NV03_M2MF_PITCH_OUT / 4];
 	uint8_t *src, *dst;
 
+	if (m[NV03_M2MF_DMA_NOTIFY / 4] != NV11_HANDLE_DMA_NOTIFY) {
+		fault(g, "M2MF without a notifier");
+		return;
+	}
+	if (src_pitch > NV03_M2MF_PITCH_MAX || dst_pitch > NV03_M2MF_PITCH_MAX ||
+	    bytes > NV03_M2MF_LINE_LENGTH_MAX || lines > NV03_M2MF_LINE_COUNT_MAX) {
+		fault(g, "M2MF transfer of %u x %u, pitch %u -> %u, is too large", bytes, lines,
+		      src_pitch, dst_pitch);
+		return;
+	}
 	if (!bytes || !lines)
 		return;
 	src = surface(g, m[NV03_M2MF_DMA_IN / 4], m[NV03_M2MF_OFFSET_IN / 4], src_pitch, 1, 0, 0,

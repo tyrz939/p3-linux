@@ -20,6 +20,8 @@
 
 struct agp_bridge_data;
 struct agp_memory;
+struct nv11_disp;
+struct seq_file;
 
 #define NV11_POOLS		3	/* indexed by NV11_DOMAIN_* */
 #define NV11_DOMAIN_USERD	3	/* internal: channel doorbell object */
@@ -53,6 +55,7 @@ struct nv11_tile {
 };
 
 #define NV11_CHAN_OBJECTS	10
+#define NV11_NOTIFY_SIZE	64
 
 /*
  * The one hardware channel. Written under nv11_device.lock. active, dead and
@@ -62,7 +65,13 @@ struct nv11_tile {
 struct nv11_channel {
 	bool active;
 	bool dead;			/* fatal pusher error, needs CHANNEL_FREE */
-	bool stopped;			/* DMA mode is off, USERD GET/PUT mean nothing */
+	/*
+	 * DMA mode is off. PFIFO takes any access to USERD for PIO now: a read
+	 * raises RUNOUT, a write executes as a method. Everybody has to use
+	 * the snapshot instead. Changes under both lock and hw_lock.
+	 */
+	bool stopped;
+	u32 *snapshot;			/* a page: USERD GET, PUT, REFERENCE at the stop */
 	u32 gen;			/* bumped on every create and destroy */
 	u32 chid;
 	struct drm_file *owner;
@@ -105,6 +114,8 @@ struct nv11_device {
 	struct drm_mm inst_heap;	/* PRAMIN */
 	struct nv11_inst dma_vram;
 	struct nv11_inst dma_agp;	/* unused with PCI GART */
+	struct nv11_inst ntfy_buf;	/* scratch notifier for M2MF */
+	struct nv11_inst dma_notify;
 
 	/* Lock order: mm_lock, lock, hw_lock. */
 	struct mutex mm_lock;		/* pools, pool_used, tile allocation */
@@ -118,6 +129,8 @@ struct nv11_device {
 	bool halted;			/* set once; the GPU is quiet for good */
 	struct nv11_channel chan;
 	wait_queue_head_t fence_wq;
+
+	struct nv11_disp *disp;		/* NULL: render only */
 
 	atomic_t gr_errors;
 	atomic_t fifo_errors;
@@ -135,6 +148,16 @@ static inline u32 nv_rd32(struct nv11_device *nv, u32 reg)
 static inline void nv_wr32(struct nv11_device *nv, u32 reg, u32 val)
 {
 	writel(val, nv->mmio + reg);
+}
+
+static inline u8 nv_rd08(struct nv11_device *nv, u32 reg)
+{
+	return readb(nv->mmio + reg);
+}
+
+static inline void nv_wr08(struct nv11_device *nv, u32 reg, u8 val)
+{
+	writeb(val, nv->mmio + reg);
 }
 
 /* Clear @mask, set @val; returns the previous value. */
@@ -198,6 +221,8 @@ void nv11_fifo_intr(struct nv11_device *nv);
 void nv11_fifo_pause(struct nv11_device *nv);
 void nv11_fifo_resume(struct nv11_device *nv);
 void nv11_fifo_halt(struct nv11_device *nv);
+void nv11_channel_get_put(struct nv11_device *nv, u32 *get, u32 *put);
+u32 nv11_channel_reference(struct nv11_device *nv);
 bool nv11_gpu_sync(struct nv11_device *nv);
 void nv11_channel_release(struct nv11_device *nv, struct drm_file *file);
 int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
@@ -210,6 +235,13 @@ bool nv11_gr_idle(struct nv11_device *nv, unsigned int us);
 void nv11_gr_unload_context(struct nv11_device *nv);
 void nv11_gr_intr(struct nv11_device *nv);
 void nv11_tile_prog(struct nv11_device *nv, int i);
+
+/* ----------------------------------------------------------- nv11drm_disp.c */
+int nv11_disp_init(struct nv11_device *nv);
+void nv11_disp_probe(struct nv11_device *nv);
+void nv11_disp_fini(struct nv11_device *nv);
+void nv11_disp_vblank(struct nv11_device *nv);
+void nv11_disp_show(struct nv11_device *nv, struct seq_file *m);
 
 /* ------------------------------------------------------------ nv11drm_drv.c */
 void nv11_engine_reset(struct nv11_device *nv);

@@ -124,7 +124,7 @@ struct sw_raster {
 	uint32_t blend_src, blend_dst, blend_eq, blend_color;
 	uint32_t color_mask;
 
-	uint64_t pixels;
+	uint64_t fragments, pixels;
 	const uint32_t *(*swizzle)(void *priv, uint32_t lw, uint32_t lh, bool y);
 	void *swizzle_priv;
 

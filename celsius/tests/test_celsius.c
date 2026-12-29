@@ -16,6 +16,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <drm/drm_fourcc.h>
+
 #include "celsius/celsius.h"
 #include "celsius/nv11_uapi.h"
 #include "fake_drm.h"
@@ -297,6 +299,16 @@ static void test_validator(void)
 			CHECK(!ok_ && has_issue(&v, code, false), "not caught (%u errors)", v.errors); \
 	} while (0)
 
+	/* Z16 is implied by R5G6B5; asking for it raises DATA_ERROR. */
+	EXPECT(CEL_ISSUE_NONE, 0x00040208, 0x103);
+	EXPECT(CEL_ISSUE_BAD_VALUE, 0x00040208, 0x113);
+
+	/* M2MF limits, as measured on NV11. */
+	EXPECT(CEL_ISSUE_NONE, 0x00102314, 32767, 32767, 0x3fffff, 2047);
+	EXPECT(CEL_ISSUE_BAD_VALUE, 0x00042314, 32768);
+	EXPECT(CEL_ISSUE_BAD_VALUE, 0x0004231c, 0x400000);
+	EXPECT(CEL_ISSUE_BAD_VALUE, 0x00042320, 2048);
+
 	/* Render target switches need six NOPs. */
 	EXPECT(CEL_ISSUE_NONE, NOPS5, NOP, 0x00080210, 0x10000, split);
 	EXPECT(CEL_ISSUE_RT_NO_NOPS, NOPS5, 0x00080210, 0x10000, split);
@@ -443,7 +455,22 @@ static void test_triangle(void)
 	CHECK(stats.triangles == 1 && stats.draw_calls == 1 && stats.submits == 1, "stats");
 	CHECK(fabs((double)stats.pixels - fabs(area) / 2) < 120, "%llu pixels, area %.0f",
 	      (unsigned long long)stats.pixels, fabs(area) / 2);
+	CHECK(stats.fragments == stats.pixels, "%llu fragments, though nothing rejects any",
+	      (unsigned long long)stats.fragments);
 	close_ctx(&c);
+}
+
+/* Pitches the tile regions take, without those that are slow at 16 bpp. */
+static void test_tile_pitch(void)
+{
+	static const struct { uint32_t bytes, pitch; } want[] = {
+		{ 1, 512 }, { 640 * 2, 1536 }, { 800 * 2, 2048 }, { 1024 * 2, 2048 },
+		{ 640 * 4, 2560 }, { 800 * 4, 3584 }, { 1024 * 4, 4096 }, { 2048 * 4, 8192 },
+	};
+
+	for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+		CHECK(cel_tile_pitch(want[i].bytes) == want[i].pitch, "%u bytes: pitch %u, not %u",
+		      want[i].bytes, cel_tile_pitch(want[i].bytes), want[i].pitch);
 }
 
 /* Eight directional lights on a finely tessellated unit sphere. */
@@ -717,6 +744,122 @@ static void test_dot3(void)
 	}
 	/* Both vectors are quantised to 8 bits: up to 2 * sqrt(3) steps. */
 	CHECK(lit > 3000 && worst <= 4.5, "N.L off by %.2f", worst);
+	close_ctx(&c);
+}
+
+/*
+ * Cube maps on NV11 are looked up with (s, t, q). Six faces in six colours show
+ * which direction arrives, for every way to supply r and across state changes
+ * that need a different texture matrix.
+ */
+static void test_cube_maps(void)
+{
+	static const uint32_t face_color[6] = {
+		0xffff0000, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xff0000ff, 0xffffff00,
+	};
+	/* +X, -X, +Y, -Y, +Z, -Z, each clearly inside its face. */
+	static const float dir[6][3] = {
+		{ 1, 0.3f, -0.2f }, { -1, 0.3f, 0.2f }, { 0.2f, 1, -0.3f },
+		{ 0.3f, -1, 0.2f }, { 0.3f, 0.2f, 1 }, { -0.2f, 0.3f, -1 },
+	};
+	enum { AUTO, USER_MATRIX, CUBE_Q, MODES };
+	struct ctx c = open_ctx(60, 40);
+	cel_state_desc d = { .combiner = &cel_rc_preset_replace };
+	cel_texture *cube, *flat;
+	cel_state *st[MODES], *st2d;
+	uint32_t texels[16];
+	cel_validation v;
+	cel_mat4 half;
+
+	REQUIRE(!cel_texture_create(c.dev, &(cel_texture_desc){ .kind = CEL_TEX_CUBE, .width = 4,
+								.height = 4 }, &cube), c.dev);
+	for (uint32_t f = 0; f < 6; f++) {
+		for (int i = 0; i < 16; i++)
+			texels[i] = face_color[f];
+		REQUIRE(!cel_texture_upload(cube, f, 0, texels, 0), c.dev);
+	}
+	REQUIRE(!cel_texture_create(c.dev, &(cel_texture_desc){ .width = 4, .height = 4 }, &flat),
+		c.dev);
+	for (int i = 0; i < 16; i++)
+		texels[i] = i % 4 < 2 ? 0xff808080 : 0xffffffff;
+	REQUIRE(!cel_texture_upload(flat, 0, 0, texels, 0), c.dev);
+
+	d.sampler[0] = (cel_sampler){ .min = CEL_FILTER_NEAREST, .mag = CEL_FILTER_NEAREST };
+	d.tex[0] = cube;
+	st[AUTO] = bake(&c, &d);
+	d.sampler[0].cube_q = true;
+	st[CUBE_Q] = bake(&c, &d);
+	d.sampler[0].cube_q = false;
+	d.sampler[0].matrix = true;
+	st[USER_MATRIX] = bake(&c, &d);
+	d.tex[0] = flat;
+	st2d = bake(&c, &d);
+
+	/* The user matrix belongs to 2D texturing and to USER_MATRIX alike. For
+	 * directions, uniform scaling changes nothing. */
+	cel_mat4_identity(&half);
+	half.m[0] = half.m[5] = half.m[10] = 0.5f;
+
+	begin(&c, 0);
+	pixel_space(&c);
+	cel_matrix(c.cb, CEL_MAT_TEX0, &half);
+	for (int f = 0; f < 6; f++) {
+		for (int mode = 0; mode < MODES; mode++) {
+			const float *r = dir[f];
+
+			cel_bind(c.cb, st[mode]);
+			cel_imm_begin(c.cb, CEL_QUADS);
+			if (mode == CUBE_Q)
+				cel_imm_texcoord(c.cb, 0, r[0], r[1], 77, r[2]);
+			else
+				cel_imm_texcoord(c.cb, 0, r[0], r[1], r[2], 1);
+			for (int i = 0; i < 4; i++)
+				cel_imm_vertex(c.cb, (float)(f * 10 + (i / 2) * 10),
+					       (float)(mode * 10 + (i == 1 || i == 2) * 10), 0);
+			cel_imm_end(c.cb);
+		}
+		/* s = 0.75 is halved to 0.375: the grey half. */
+		cel_bind(c.cb, st2d);
+		cel_imm_begin(c.cb, CEL_QUADS);
+		cel_imm_texcoord(c.cb, 0, 0.75f, 0.5f, 0, 1);
+		for (int i = 0; i < 4; i++)
+			cel_imm_vertex(c.cb, (float)(f * 10 + (i / 2) * 10),
+				       (float)(30 + (i == 1 || i == 2) * 10), 0);
+		cel_imm_end(c.cb);
+	}
+	finish(&c, "cube_maps");
+	for (uint32_t f = 0; f < 6; f++) {
+		for (uint32_t mode = 0; mode < MODES; mode++)
+			CHECK(pixel(&c, f * 10 + 5, mode * 10 + 5) == face_color[f],
+			      "face %u, mode %u: %08x", f, mode, pixel(&c, f * 10 + 5, mode * 10 + 5));
+		CHECK(pixel(&c, f * 10 + 5, 35) == 0xff808080, "2D after a cube map: %08x",
+		      pixel(&c, f * 10 + 5, 35));
+	}
+
+	/* What the hardware would get wrong is an error: no q in the array. */
+	for (int comps = 3; comps <= 4; comps++) {
+		cel_buffer *vb = upload(&c, dir, sizeof(dir), CEL_BUF_AGP);
+		const uint32_t *w;
+		size_t n;
+
+		cel_set_target(c.cb, c.rt);
+		cel_bind(c.cb, st[CUBE_Q]);
+		cel_vbuf(c.cb, CEL_ATTR_POS, vb, 0, 12, CEL_F32x3);
+		cel_vbuf(c.cb, CEL_ATTR_TEX0, vb, 0, 16, comps == 3 ? CEL_F32x3 : CEL_F32x4);
+		cel_draw_arrays(c.cb, CEL_TRIS, 0, 3);
+		w = cel_cmdbuf_words(c.cb, &n);
+		CHECK(cel_validate_pushbuf(c.dev, w, n, &v) == (comps == 4) &&
+		      has_issue(&v, CEL_ISSUE_CUBE_Q, false) == (comps == 3),
+		      "cube_q with %d components", comps);
+		cel_cmdbuf_reset(c.cb);
+		cel_buffer_destroy(vb);
+	}
+
+	for (int mode = 0; mode < MODES; mode++)
+		cel_state_free(st[mode]);
+	cel_state_free(st2d);
+	cel_texture_destroy(cube);
+	cel_texture_destroy(flat);
 	close_ctx(&c);
 }
 
@@ -1335,6 +1478,34 @@ static void test_2d_and_rtt(void)
 	CHECK(map[1024] == 64 && map[1024 + 16] == 96 && map[1024 + 127] == 64 + 7 * 32 + 15, "M2MF copy");
 
 	cel_buffer_destroy(buf);
+
+	/* Past every limit of M2MF: a line over 4 MiB, a pitch over 32767. */
+	{
+		const uint32_t size = 5u << 20, pitch = 40000;
+		cel_buffer *big, *vram;
+		uint32_t *in, *out, bad = 0;
+
+		REQUIRE(!cel_buffer_create(c.dev, size, CEL_BUF_AGP, &big), c.dev);
+		REQUIRE(!cel_buffer_create(c.dev, size, CEL_BUF_VRAM_LOW, &vram), c.dev);
+		in = cel_buffer_map(big);
+		out = cel_buffer_map(vram);
+		for (uint32_t i = 0; i < size / 4; i++) {
+			in[i] = i * 2654435761u;
+			out[i] = 0;
+		}
+		cel_copy(c.cb, vram, 0, 0, big, 0, 0, size, 1);
+		REQUIRE(cel_submit(c.cb) && !cel_wait_idle(c.dev), c.dev);
+		CHECK(!memcmp(in, out, size), "5 MiB line");
+		memset(out, 0, size);
+		cel_copy(c.cb, vram, 0, pitch, big, 0, pitch, 100, 50);
+		REQUIRE(cel_submit(c.cb) && !cel_wait_idle(c.dev), c.dev);
+		for (uint32_t i = 0; i < pitch / 4 * 50; i++)
+			bad += out[i] != (i % (pitch / 4) < 25 ? in[i] : 0);
+		CHECK(!bad, "wide pitch: %u dwords differ", bad);
+		cel_buffer_destroy(big);
+		cel_buffer_destroy(vram);
+	}
+
 	cel_target_destroy(small);
 	cel_texture_destroy(view);
 	cel_target_destroy(off);
@@ -2095,6 +2266,125 @@ static void test_kernel_backends(void)
 	close_ctx(&ref);
 }
 
+/* -------------------------------------------------------------- display */
+
+static void test_display_format(cel_format color, uint32_t w, uint32_t h, uint32_t pitch,
+				uint32_t fourcc)
+{
+	/* One clear colour per frame and what it is in memory. */
+	static const struct {
+		uint32_t argb, x8, r5;
+	} frame[] = {
+		{ 0xffff0000, 0xffff0000, 0xf800 }, { 0xff00ff00, 0xff00ff00, 0x07e0 },
+		{ 0xff0000ff, 0xff0000ff, 0x001f }, { 0xffffffff, 0xffffffff, 0xffff },
+	};
+	struct fake_drm_screen s;
+	cel_display_info info;
+	cel_display *disp;
+	cel_target *seen[4];
+	cel_target_desc td;
+	const char *err;
+	cel_device *dev;
+	cel_cmdbuf *cb;
+
+	fake_drm_install(FAKE_NV11DRM);
+	REQUIRE(!cel_device_open(&(cel_device_desc){ .backend = CEL_BACKEND_NV11DRM,
+						     .validate = true }, &dev), dev);
+	REQUIRE(!cel_cmdbuf_create(dev, &cb), dev);
+
+	CHECK(cel_display_open(dev, 720, 400, color, &disp) == -ENOENT && !disp,
+	      "a mode the monitor does not have");
+	CHECK(!fake_drm_get_screen().mode_sets, "that must not touch the screen");
+
+	REQUIRE(!cel_display_open(dev, w, h, color, &disp), dev);
+	cel_display_get_info(disp, &info);
+	CHECK(info.width == w && info.height == h && info.color == color && !info.monitor,
+	      "%ux%u", info.width, info.height);
+	/* DMT: 25.175 MHz / (800 * 525), 65 MHz / (1344 * 806) */
+	CHECK(info.refresh_mhz == (w == 640 ? 59940 : 60004), "%u mHz", info.refresh_mhz);
+	s = fake_drm_get_screen();
+	CHECK(s.pixels && s.width == w && s.height == h && s.pitch == pitch && s.format == fourcc,
+	      "%ux%u pitch %u format %x", s.width, s.height, s.pitch, s.format);
+	CHECK(s.refresh_hz == (w == 640 ? 59 : 60), "the 60 Hz progressive mode, not %u Hz",
+	      s.refresh_hz);
+
+	for (size_t i = 0; i < COUNT(frame); i++) {
+		cel_target *rt = cel_display_backbuffer(disp);
+		uint32_t bad = 0;
+
+		seen[i] = rt;
+		cel_target_get_desc(rt, &td);
+		CHECK(td.width == w && td.depth == (pitch / w == 2 ? CEL_FMT_Z16 : CEL_FMT_Z24S8),
+		      "back buffer format");
+		s = fake_drm_get_screen();
+		CHECK(s.pixels != cel_buffer_map(cel_target_color_buffer(rt)),
+		      "drawing to the buffer on screen");
+		cel_set_target(cb, rt);
+		cel_clear(cb, CEL_CLEAR_ALL, frame[i].argb, 1, 0);
+		REQUIRE(cel_submit(cb), dev);
+		REQUIRE(!cel_display_present(disp, i & 1), dev);
+		s = fake_drm_get_screen();
+		for (uint32_t y = 0; y < h; y++)
+			for (uint32_t x = 0; x < w; x++)
+				bad += td.color == CEL_FMT_R5G6B5 ?
+				       ((const uint16_t *)(s.pixels + y * s.pitch))[x] != frame[i].r5 :
+				       ((const uint32_t *)(s.pixels + y * s.pitch))[x] != frame[i].x8;
+		CHECK(!bad, "frame %zu: %u wrong pixels on screen", i, bad);
+	}
+	CHECK(seen[0] != seen[1] && seen[0] == seen[2] && seen[1] == seen[3], "buffers alternate");
+	CHECK(cel_target_depth_buffer(seen[0]) == cel_target_depth_buffer(seen[1]),
+	      "one depth buffer for both");
+	cel_display_get_info(disp, &info);
+	CHECK(s.mode_sets == 1 && s.sync_flips == 2 && s.async_flips == 2 && info.presents == 4,
+	      "%u mode sets, %u + %u flips", s.mode_sets, s.sync_flips, s.async_flips);
+
+	CHECK(!cel_display_close(disp), "%s", cel_last_error(dev));
+	s = fake_drm_get_screen();
+	CHECK(!s.pixels && s.mode_sets == 2, "the CRTC is still on");
+	cel_cmdbuf_destroy(cb);
+	cel_device_close(dev);
+	err = fake_drm_remove();
+	CHECK(!err, "%s", err);
+}
+
+static void test_display(void)
+{
+	struct ctx c = open_ctx(16, 16);
+	cel_display *disp;
+
+	CHECK(cel_display_open(c.dev, 640, 480, CEL_FMT_X8R8G8B8, &disp) == -ENODEV && !disp,
+	      "the software backend has no monitor");
+	close_ctx(&c);
+
+	test_display_format(CEL_FMT_X8R8G8B8, 640, 480, 2560, DRM_FORMAT_XRGB8888);
+	test_display_format(CEL_FMT_A8R8G8B8, 1024, 768, 4096, DRM_FORMAT_XRGB8888);
+	test_display_format(CEL_FMT_R5G6B5, 1024, 768, 2048, DRM_FORMAT_RGB565);
+
+	/* A hang must surface as an error and still let go of the screen. */
+	{
+		cel_device *dev;
+		cel_cmdbuf *cb;
+		const char *err;
+
+		fake_drm_install(FAKE_NV11DRM);
+		REQUIRE(!cel_device_open(&(cel_device_desc){ .backend = CEL_BACKEND_NV11DRM },
+					 &dev), dev);
+		REQUIRE(!cel_cmdbuf_create(dev, &cb), dev);
+		REQUIRE(!cel_display_open(dev, 640, 480, CEL_FMT_X8R8G8B8, &disp), dev);
+		cel_set_target(cb, cel_display_backbuffer(disp));
+		cel_clear(cb, CEL_CLEAR_COLOR, 0, 1, 0);
+		fake_drm_hang();
+		REQUIRE(cel_submit(cb), dev);
+		CHECK(cel_display_present(disp, false) == -EIO, "hang not reported");
+		CHECK(!fake_drm_get_screen().async_flips, "flip to an unfinished frame");
+		CHECK(!cel_display_close(disp), "%s", cel_last_error(dev));
+		cel_cmdbuf_destroy(cb);
+		cel_device_close(dev);
+		err = fake_drm_remove();
+		CHECK(!err, "%s", err);
+	}
+}
+
 /* ------------------------------------------------- checksums, benchmark */
 
 static void test_checksums(void)
@@ -2158,11 +2448,13 @@ int main(int argc, char **argv)
 		{ "sphere, 8 lights", test_lit_sphere },
 		{ "light models", test_light_models },
 		{ "DOT3 bump mapping", test_dot3 },
+		{ "cube maps", test_cube_maps },
 		{ "2D+1D attenuation", test_attenuation },
 		{ "shadow volumes", test_shadow_volumes },
 		{ "textures", test_textures },
 		{ "pixel pipeline", test_pixel_pipeline },
 		{ "fog", test_fog },
+		{ "tile pitch", test_tile_pitch },
 		{ "primitives", test_primitives },
 		{ "2D engine, RTT", test_2d_and_rtt },
 		{ "flush", test_flush },
@@ -2171,6 +2463,7 @@ int main(int argc, char **argv)
 		{ "mipmaps", test_mipmaps },
 		{ "matrices", test_matrices },
 		{ "kernel backends", test_kernel_backends },
+		{ "display", test_display },
 		{ "checksums", test_checksums },
 	};
 	bool run_bench = false;

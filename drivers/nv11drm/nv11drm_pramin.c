@@ -142,6 +142,8 @@ static void nv11_pramin_fini(struct drm_device *drm, void *unused)
 	struct nv11_device *nv = to_nv11(drm);
 
 	nv11_inst_del(&nv->gart.table);
+	nv11_inst_del(&nv->dma_notify);
+	nv11_inst_del(&nv->ntfy_buf);
 	nv11_inst_del(&nv->dma_agp);
 	nv11_inst_del(&nv->dma_vram);
 	drm_mm_takedown(&nv->inst_heap);
@@ -162,6 +164,22 @@ int nv11_pramin_init(struct nv11_device *nv)
 		nv_wi32(nv, i, 0);
 
 	ret = nv11_dma_new(nv, NV_DMA_FLAGS_VRAM_LINEAR, 0, nv->vram_usable, &nv->dma_vram);
+	if (ret)
+		return ret;
+
+	/*
+	 * M2MF writes a 16-byte completion record, the second one of its
+	 * notifier, after every copy, and hangs with STATE_INVALID if it has
+	 * nowhere to put it. PRAMIN is VRAM seen backwards: offset x is at
+	 * (top - x), in units of 16 bytes. A 64-byte block is the same
+	 * memory either way, whatever the unit.
+	 */
+	ret = nv11_inst_new(nv, NV11_NOTIFY_SIZE, NV11_NOTIFY_SIZE, &nv->ntfy_buf);
+	if (ret)
+		return ret;
+	ret = nv11_dma_new(nv, NV_DMA_FLAGS_VRAM_LINEAR,
+			   nv->vram_size - nv->ntfy_buf.node.start - NV11_NOTIFY_SIZE,
+			   NV11_NOTIFY_SIZE, &nv->dma_notify);
 	if (ret)
 		return ret;
 

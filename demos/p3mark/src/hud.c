@@ -107,7 +107,7 @@ void pm_hud_init(struct pm_app *a)
 					bit(g, (int)x, (int)y) ? 0xffffffff : 0x00ffffff;
 		}
 	}
-	a->font = pm_texture(a, img, PM_TEX_NOMIP);
+	a->font = pm_texture(a, img, PM_TEX_NOMIP | PM_TEX_GREY);
 	a->hud_flat = pm_state(a, &(cel_state_desc){ .blend = CEL_BLEND_ALPHA });
 	a->hud_text = pm_state(a, &(cel_state_desc){
 		.blend = CEL_BLEND_ALPHA,
@@ -241,15 +241,17 @@ void pm_hud(struct pm_app *a, const struct pm_scene *s, uint32_t index, uint32_t
 		text(&b, W - 10 - text_width(line, 8), 6, 8, gold, line);
 		if (frames > 1)
 			snprintf(line, sizeof(line), "FRAME %u/%u", frame + 1, frames);
+		else if (!frames)	/* runs by the clock */
+			snprintf(line, sizeof(line), "FRAME %u", frame + 1);
 		else
 			snprintf(line, sizeof(line), "%s",
 				 a->info.backend == CEL_BACKEND_SW ? "REFERENCE" : "HARDWARE");
 		text(&b, W - 10 - text_width(line, 8), 17, 8, dim, line);
 
-		snprintf(line, sizeof(line), "%ux%ux32 Z24S8", a->w, a->h);
+		pm_mode_name(a, line, sizeof(line));
 		text(&b, 18, y, 8, gold, s->title);
 		text(&b, W - 10 - text_width(line, 8), y, 8, dim, line);
-		text(&b, 18, y + 12, 8, dim, s->tech);
+		text(&b, 18, y + 12, 8, dim, a->bpp == 16 && s->tech16 ? s->tech16 : s->tech);
 
 		snprintf(line, sizeof(line), "TRIS %u  LIGHTS %u  PASSES %u  PUSHBUF %u KB", est.tris,
 			 a->active_lights, a->num_passes - 1, (uint32_t)(est.push / 1024));

@@ -174,7 +174,13 @@ static vm_fault_t nv11_vm_fault(struct vm_fault *vmf)
 		return ret;
 
 	mutex_lock(&nv->lock);
-	if (!nv->halted && nv->chan.active && nv->chan.userd == bo) {
+	if (!nv->halted && nv->chan.active && nv->chan.userd == bo && nv->chan.stopped) {
+		/* Plain memory: reads are harmless, doorbells go nowhere, and
+		 * the client learns of the loss from its next fence wait. */
+		ret = vmf_insert_pfn_prot(vma, vmf->address,
+					  virt_to_phys(nv->chan.snapshot) >> PAGE_SHIFT,
+					  vm_get_page_prot(vma->vm_flags));
+	} else if (!nv->halted && nv->chan.active && nv->chan.userd == bo) {
 		phys = nv->mmio_phys + NV_USERD(nv->chan.chid) +
 		       (vmf->address & PAGE_MASK) - vma->vm_start;
 		ret = vmf_insert_pfn(vma, vmf->address, phys >> PAGE_SHIFT);
@@ -325,11 +331,14 @@ static void nv11_gem_fini(struct drm_device *drm, void *unused)
 
 int nv11_gem_init(struct nv11_device *nv)
 {
-	nv->pool_size[NV11_DOMAIN_VRAM_LOW] = nv->vram_split;
+	const u32 low = nv->vram_split - NV11_VGA_PLANES_SIZE;
+
+	nv->pool_size[NV11_DOMAIN_VRAM_LOW] = low;
 	nv->pool_size[NV11_DOMAIN_VRAM_HIGH] = nv->vram_usable - nv->vram_split;
 	nv->pool_size[NV11_DOMAIN_AGP] = nv->gart.size;
 
-	drm_mm_init(&nv->pool[NV11_DOMAIN_VRAM_LOW], 0, nv->vram_split);
+	/* The VGA text console keeps its characters and font at the bottom. */
+	drm_mm_init(&nv->pool[NV11_DOMAIN_VRAM_LOW], NV11_VGA_PLANES_SIZE, low);
 	drm_mm_init(&nv->pool[NV11_DOMAIN_VRAM_HIGH], nv->vram_split,
 		    nv->vram_usable - nv->vram_split);
 	drm_mm_init(&nv->pool[NV11_DOMAIN_AGP], 0, nv->gart.size);
