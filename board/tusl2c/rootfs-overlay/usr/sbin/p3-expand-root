@@ -1,0 +1,23 @@
+#!/bin/sh
+# Safely expand partition 2 (P3ROOT) and its ext4 filesystem to fill the SSD,
+# leaving partition 1 (/boot, 128 MB ext2) untouched.
+set -eu
+
+ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null || awk '$2 == "/" {print $1; exit}' /proc/mounts)
+case "$ROOT_DEV" in
+  /dev/sd[a-z]2|/dev/hd[a-z]2)
+    DISK="${ROOT_DEV%2}"
+    PART=2
+    ;;
+  *)
+    echo "Refusing to expand non-standard root device: $ROOT_DEV" >&2
+    exit 1
+    ;;
+esac
+
+echo "Expanding ${ROOT_DEV} (partition ${PART}) on ${DISK} to fill disk..."
+echo ", +" | sfdisk -N "$PART" --no-reread --force "$DISK"
+partx -u "$DISK"
+resize2fs "$ROOT_DEV"
+echo "Done:"
+df -h / /boot 2>/dev/null || df -h /

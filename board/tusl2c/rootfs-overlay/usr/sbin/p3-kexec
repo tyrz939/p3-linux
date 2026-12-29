@@ -1,0 +1,35 @@
+#!/bin/sh
+# Fast-reboot into a kernel image via kexec, skipping BIOS POST (~2 seconds).
+# Usage: p3-kexec [/boot/bzImage]
+set -eu
+
+KERNEL="${1:-/boot/bzImage}"
+CMDLINE="$(cat /proc/cmdline)"
+
+ROOT_FSTYPE=$(findmnt -n -o FSTYPE / 2>/dev/null || awk '$2 == "/" {print $3; exit}' /proc/mounts)
+if [ "$ROOT_FSTYPE" = "rootfs" ] || [ "$ROOT_FSTYPE" = "tmpfs" ]; then
+  echo "Refusing kexec from live RAM rootfs (no initrd path available). Use 'reboot'." >&2
+  exit 1
+fi
+
+if [ ! -f "$KERNEL" ]; then
+  echo "Kernel not found: $KERNEL" >&2
+  exit 1
+fi
+
+echo "Loading $KERNEL with cmdline: $CMDLINE"
+kexec -l "$KERNEL" --command-line="$CMDLINE"
+
+# Flush buffers and cleanly remount all filesystems read-only before kexec
+sync
+if [ -w /proc/sysrq-trigger ]; then
+  echo s > /proc/sysrq-trigger 2>/dev/null || true
+  sleep 0.3
+  echo u > /proc/sysrq-trigger 2>/dev/null || true
+  sleep 0.3
+else
+  mount -o remount,ro / 2>/dev/null || true
+fi
+
+echo "Executing kexec..."
+exec kexec -e

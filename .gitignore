@@ -1,0 +1,16 @@
+# Buildroot downloads, build outputs, and local state
+/dl/
+/output/
+/buildroot-*/
+/sdk/
+/.ssh_authorized_keys
+/.ssh_host_*
+*.img
+*.iso
+*.ko
+*.o
+*.mod*
+*.order
+*.symvers
+.*.cmd
+.tmp_versions/

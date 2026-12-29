@@ -1,0 +1,12 @@
+# Ultra-lean OpenSSH daemon config for p3-linux remote agent dev
+# Root password ('p3') works on local VGA/serial console only; SSH requires key auth.
+Port 22
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+PasswordAuthentication no
+PermitEmptyPasswords no
+UseDNS no
+Subsystem sftp /usr/libexec/sftp-server
+ClientAliveInterval 30
+ClientAliveCountMax 4

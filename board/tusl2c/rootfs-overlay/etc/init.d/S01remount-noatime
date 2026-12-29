@@ -1,0 +1,11 @@
+#!/bin/sh
+# Remount ext4 root with noatime for SSD longevity and lower write amplification
+case "$1" in
+  start)
+    ROOT_FSTYPE=$(findmnt -n -o FSTYPE / 2>/dev/null || awk '$2 == "/" {print $3; exit}' /proc/mounts)
+    if [ "$ROOT_FSTYPE" = "ext4" ]; then
+      mount -o remount,rw,noatime / 2>/dev/null || true
+    fi
+    ;;
+esac
+exit 0

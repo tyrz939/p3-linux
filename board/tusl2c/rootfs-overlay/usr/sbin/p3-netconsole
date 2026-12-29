@@ -1,0 +1,42 @@
+#!/bin/sh
+# Stream live kernel dmesg / oopses over UDP to a dev host via netconsole.
+# Usage: p3-netconsole <host-ip> [udp-port=6666] [iface=eth0]
+set -eu
+
+if [ $# -lt 1 ]; then
+  echo "Usage: $0 <host-ip> [port=6666] [iface=eth0]" >&2
+  exit 1
+fi
+
+REMOTE_IP="$1"
+REMOTE_PORT="${2:-6666}"
+IFACE="${3:-eth0}"
+LOCAL_IP=$(ip -4 addr show dev "$IFACE" | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}')
+
+if [ -z "$LOCAL_IP" ]; then
+  echo "No IPv4 address found on $IFACE" >&2
+  exit 1
+fi
+
+# Prime ARP entry for remote host (or default gateway if different subnet)
+ping -c 1 -W 1 "$REMOTE_IP" >/dev/null 2>&1 || true
+NEXT_HOP=$(ip route get "$REMOTE_IP" | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')
+[ -z "$NEXT_HOP" ] && NEXT_HOP="$REMOTE_IP"
+REMOTE_MAC=$(ip neigh show "$NEXT_HOP" dev "$IFACE" | awk '{for(i=1;i<NF;i++) if($i=="lladdr"){print $(i+1); exit}}')
+[ -z "$REMOTE_MAC" ] && REMOTE_MAC="ff:ff:ff:ff:ff:ff"
+
+TARGET="/sys/kernel/config/netconsole/p3dev"
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+[ -d "$TARGET" ] && { echo 0 > "$TARGET/enabled" 2>/dev/null || true; rmdir "$TARGET" 2>/dev/null || true; }
+
+mkdir -p "$TARGET"
+echo "$IFACE" > "$TARGET/dev_name"
+echo "$LOCAL_IP" > "$TARGET/local_ip"
+echo 6665 > "$TARGET/local_port"
+echo "$REMOTE_IP" > "$TARGET/remote_ip"
+echo "$REMOTE_PORT" > "$TARGET/remote_port"
+echo "$REMOTE_MAC" > "$TARGET/remote_mac"
+echo 1 > "$TARGET/enabled"
+
+echo "netconsole active: ${LOCAL_IP}:6665 -> ${REMOTE_IP}:${REMOTE_PORT} (${REMOTE_MAC} via ${IFACE})"
+echo "p3-netconsole connected from $(hostname)" > /dev/kmsg

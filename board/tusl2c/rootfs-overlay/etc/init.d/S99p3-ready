@@ -1,0 +1,41 @@
+#!/bin/sh
+# Print a crisp hardware & network summary on VGA console and serial port.
+# If DHCP hasn't assigned an address yet, add a link-local fallback (169.254.3.3/16)
+# while udhcpc continues running in the background.
+
+case "$1" in
+  start)
+    i=0
+    while [ "$i" -lt 8 ]; do
+      IP=$(ip -4 addr show dev eth0 2>/dev/null | awk '/inet / {print $2; exit}')
+      [ -n "$IP" ] && break
+      sleep 0.5
+      i=$((i + 1))
+    done
+
+    if [ -z "$IP" ]; then
+      ip addr add 169.254.3.3/16 dev eth0 2>/dev/null || true
+      IP="169.254.3.3/16 (link-local fallback; DHCP retrying)"
+    fi
+
+    MEM=$(free -m | awk '/Mem:/ {printf "%sMB used / %sMB total", $3, $2}')
+    CPU=$(awk -F: '/model name/ {gsub(/^ +/, "", $2); print $2; exit}' /proc/cpuinfo)
+    KVER=$(uname -r)
+
+    BANNER="
+============================================================
+  p3-linux ready  |  Kernel: ${KVER}
+  CPU : ${CPU}
+  RAM : ${MEM}
+  ETH0: ${IP}
+  SSH : ssh root@${IP%%/*}
+============================================================
+"
+    printf "%s" "$BANNER" > /dev/tty1 2>/dev/null || true
+    printf "%s" "$BANNER" > /dev/ttyS0 2>/dev/null || true
+    printf "%s\n" "$BANNER" > /etc/issue
+    ;;
+  stop|restart)
+    ;;
+esac
+exit 0
