@@ -277,9 +277,23 @@ static struct mark scene_mark(const struct pm_app *a)
 	return (struct mark){ a->num_tex, a->num_buf, a->num_state, a->num_target, a->num_mem };
 }
 
+static void drain(struct pm_app *a)
+{
+	if (cel_wait_idle(a->dev))
+		pm_die(a, "waiting for the GPU");
+}
+
+/* Show what has been presented so far, all of it, and let the GPU finish. */
+static void settle(struct pm_app *a)
+{
+	if (a->display && cel_display_finish(a->display))
+		pm_die(a, "showing the last frame");
+	drain(a);
+}
+
 static void scene_release(struct pm_app *a, struct mark m)
 {
-	cel_wait_idle(a->dev);
+	drain(a);
 	while (a->num_state > m.state)
 		cel_state_free(a->state[--a->num_state].s);
 	while (a->num_tex > m.tex)
@@ -352,7 +366,7 @@ static void run_scene(struct pm_app *a, const struct options *o, uint32_t index,
 		if (o->frames ? f == (int64_t)o->frames : at * 1000 >= (float)SHOW_MS)
 			break;
 		if (f == 0) {
-			cel_wait_idle(a->dev);
+			settle(a);
 			now = pm_now_ms();
 			fps = 1e3 / (now - start);	/* until there is something better */
 			start = meter = now;
@@ -391,7 +405,7 @@ static void run_scene(struct pm_app *a, const struct options *o, uint32_t index,
 			uint32_t *px = f == 0 ? r->image : scratch;
 			double t;
 
-			cel_wait_idle(a->dev);	/* the GPU's time does count */
+			drain(a);	/* the GPU's time does count */
 			t = pm_now_ms();
 			if (cel_target_read_color(a->rt, px))
 				pm_die(a, "readback");
@@ -425,7 +439,7 @@ static void run_scene(struct pm_app *a, const struct options *o, uint32_t index,
 			metered = 0;
 		}
 	}
-	cel_wait_idle(a->dev);
+	settle(a);
 	r->frame_ms = (pm_now_ms() - start) / r->frames;
 	r->cpu_ms /= r->frames;
 	r->fps = 1e3 / r->frame_ms;
@@ -585,6 +599,8 @@ int main(int argc, char **argv)
 	char mode[40];
 	int err;
 
+	/* Flush denormals to zero: on a Pentium III an operation that makes one takes 142 cycles. */
+	_mm_setcsr(_mm_getcsr() | 0x8000);
 	err = cel_device_open(&desc, &a->dev);
 	if (err) {
 		fprintf(stderr, "p3mark: cannot open the %s backend: %s\n",
@@ -660,8 +676,9 @@ int main(int argc, char **argv)
 		free(result[i].image);
 	}
 	scene_release(a, (struct mark){ 0 });
-	if (cel_display_close(a->display))
-		fprintf(stderr, "p3mark: %s\n", cel_last_error(a->dev));
+	err = cel_display_close(a->display);
+	if (err)
+		fprintf(stderr, "p3mark: FAILED to give the monitor back: %s\n", cel_last_error(a->dev));
 	cel_cmdbuf_destroy(a->cb);
 	cel_device_close(a->dev);
 	if (a->issues || allocs) {
@@ -669,5 +686,5 @@ int main(int argc, char **argv)
 			a->issues, (unsigned long long)allocs);
 		return 1;
 	}
-	return 0;
+	return err ? 1 : 0;
 }

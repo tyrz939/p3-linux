@@ -1,10 +1,21 @@
 #!/bin/sh
 # Stream live kernel dmesg / oopses over UDP to a dev host via netconsole.
-# Usage: p3-netconsole <host-ip> [udp-port=6666] [iface=eth0]
+# Usage: p3-netconsole <host-ip> [udp-port=6666] [iface=eth0] [--broadcast]
 set -eu
 
+ALLOW_BCAST=0
+ARGS=""
+for arg in "$@"; do
+  if [ "$arg" = "--broadcast" ]; then
+    ALLOW_BCAST=1
+  else
+    ARGS="$ARGS $arg"
+  fi
+done
+set -- $ARGS
+
 if [ $# -lt 1 ]; then
-  echo "Usage: $0 <host-ip> [port=6666] [iface=eth0]" >&2
+  echo "Usage: $0 <host-ip> [port=6666] [iface=eth0] [--broadcast]" >&2
   exit 1
 fi
 
@@ -23,7 +34,15 @@ ping -c 1 -W 1 "$REMOTE_IP" >/dev/null 2>&1 || true
 NEXT_HOP=$(ip route get "$REMOTE_IP" | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')
 [ -z "$NEXT_HOP" ] && NEXT_HOP="$REMOTE_IP"
 REMOTE_MAC=$(ip neigh show "$NEXT_HOP" dev "$IFACE" | awk '{for(i=1;i<NF;i++) if($i=="lladdr"){print $(i+1); exit}}')
-[ -z "$REMOTE_MAC" ] && REMOTE_MAC="ff:ff:ff:ff:ff:ff"
+if [ -z "$REMOTE_MAC" ]; then
+  if [ "$ALLOW_BCAST" -eq 1 ]; then
+    REMOTE_MAC="ff:ff:ff:ff:ff:ff"
+  else
+    echo "ERROR: Could not resolve MAC address for next-hop $NEXT_HOP on $IFACE." >&2
+    echo "       Pass --broadcast explicitly if you want Ethernet broadcast." >&2
+    exit 1
+  fi
+fi
 
 TARGET="/sys/kernel/config/netconsole/p3dev"
 mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config

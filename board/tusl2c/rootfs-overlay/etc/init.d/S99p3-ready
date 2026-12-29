@@ -13,9 +13,14 @@ case "$1" in
       i=$((i + 1))
     done
 
-    if [ -z "$IP" ]; then
-      ip addr add 169.254.3.3/16 dev eth0 2>/dev/null || true
+    SSH_LINE="(unavailable — no IPv4 address on eth0)"
+    if [ -n "$IP" ]; then
+      SSH_LINE="ssh root@${IP%%/*}"
+    elif ip addr add 169.254.3.3/16 dev eth0 2>/dev/null; then
       IP="169.254.3.3/16 (link-local fallback; DHCP retrying)"
+      SSH_LINE="ssh root@169.254.3.3"
+    else
+      IP="(none — eth0 link down or unconfigured)"
     fi
 
     MEM=$(free -m | awk '/Mem:/ {printf "%sMB used / %sMB total", $3, $2}')
@@ -28,7 +33,7 @@ case "$1" in
   CPU : ${CPU}
   RAM : ${MEM}
   ETH0: ${IP}
-  SSH : ssh root@${IP%%/*}
+  SSH : ${SSH_LINE}
 ============================================================
 "
     printf "%s" "$BANNER" > /dev/tty1 2>/dev/null || true

@@ -304,7 +304,7 @@ static void metal(struct pm_app *a, vec3 tint, float shine)
 	cel_set_material(a->cb, &(cel_material){
 		.ambient = { tint.x, tint.y, tint.z }, .diffuse = { d.x, d.y, d.z, 1 },
 		.specular = { s.x, s.y, s.z }, .shininess = shine });
-	cel_set_combiner_colors(a->cb, argb(vmul(tint, 0.80f), 1), 0);
+	pm_combiner_colors(a, argb(vmul(tint, 0.80f), 1), 0);
 }
 
 /* The studio itself, centred on the eye. */

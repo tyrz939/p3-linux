@@ -41,8 +41,11 @@ struct portal {
 	cel_buffer *alpha;	/* of the floor, per vertex */
 	uint32_t alpha_off;
 	float *floor_xz;
-	struct { float bright, dx, dy; } mote[RIBBONS][PER_RIBBON];
+	struct mote {
+		float bright, dx, dy, flicker[2];	/* cosine and sine of the phase */
+	} mote[RIBBONS][PER_RIBBON];
 	struct pm_lamp lamp[NUM_POINTS];	/* of this frame */
+	cel_mat4 shard_at[NUM_SHARDS];
 	struct pm_batch glow, sparks, star;	/* of this frame, for both passes */
 };
 
@@ -536,6 +539,7 @@ static void *portal_init(struct pm_app *a)
 	pm_torus(&m, 3.52f, 0.075f, 64, 6);
 	c->thin = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 	pm_mesh_init(&m, 0, 1);
+	m.list = true;	/* facets share no vertices */
 	pm_gem(&m, 0.34f, 0.85f, 0.70f, 0.22f, 6);
 	c->shard = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 	pm_mesh_init(&m, 0, 1);
@@ -607,7 +611,11 @@ static void *portal_init(struct pm_app *a)
 
 	for (int k = 0; k < RIBBONS; k++) {
 		for (int i = 0; i < PER_RIBBON; i++) {
-			c->mote[k][i].bright = pm_hash(i, k, 12);
+			const float bright = pm_hash(i, k, 12);
+
+			c->mote[k][i].bright = bright;
+			c->mote[k][i].flicker[0] = cosf(bright * 40);
+			c->mote[k][i].flicker[1] = sinf(bright * 40);
 			c->mote[k][i].dx = pm_hash(i, k, 13) - 0.5f;
 			c->mote[k][i].dy = pm_hash(i, k, 14) - 0.5f;
 		}
@@ -651,7 +659,7 @@ static void metal(struct pm_app *a, vec3 tint, float base, float alpha)
 	cel_set_material(a->cb, &(cel_material){
 		.ambient = { tint.x, tint.y, tint.z }, .diffuse = { d.x, d.y, d.z, 1 },
 		.specular = { s.x, s.y, s.z }, .shininess = 26 });
-	cel_set_combiner_colors(a->cb, argb(vmul(tint, base), alpha), 0);
+	pm_combiner_colors(a, argb(vmul(tint, base), alpha), 0);
 }
 
 static cel_mat4 shard_matrix(int i, float t)
@@ -809,7 +817,7 @@ static void draw_shards(struct pm_app *a, struct portal *c, const cel_mat4 *view
 	cel_matrix(a->cb, CEL_MAT_TEX0, &to_world);
 	pm_bind(a, c->st[H_GLASS][mirror]);
 	for (int i = 0; i < NUM_SHARDS; i++) {
-		const cel_mat4 at = shard_matrix(i, a->t), m = pm_mul(*view, at);
+		const cel_mat4 at = c->shard_at[i], m = pm_mul(*view, at);
 		cel_light l[8];
 
 		pm_lights_near(a, view, l, 0, c->lamp, NUM_POINTS, 2, v3(at.m[3], at.m[7], at.m[11]), v3(0, 0, 0));
@@ -830,72 +838,92 @@ static void draw_swirl(struct pm_app *a, struct portal *c, const cel_mat4 *view,
 	pm_draw(a, &c->disc, PM_UV0);
 }
 
-/* Particles spiral down the nave and tighten into the eye of the gate. */
-static vec3 ribbon_point(int r, float u, float t)
-{
-	float ang = PM_TAU * (float)r / RIBBONS + u * 8.5f + t * 0.35f;
-	float rad = lerpf(2.75f, 0.25f, powf(u, 1.35f)) * (1 + 0.10f * sinf(u * 21 + (float)r * 2 + t));
+/* Where the particles are along a ribbon, and what does not depend on which ribbon it is. */
+struct ribbon_step {
+	float u, radius, y, z;
+	float turn[2], ripple[2];	/* cosine and sine of the phases, without the ribbon's own */
+	float life, cool;
+};
 
-	return v3(cosf(ang) * rad * 1.12f, lerpf(3.35f, PORTAL_Y, u) + sinf(ang) * rad,
-		  lerpf(2.6f, PORTAL_Z + 0.4f, u));
+/* Particles spiral down the nave and tighten into the eye of the gate. */
+static void ribbon_steps(struct ribbon_step *p, float t)
+{
+	for (int i = 0; i < PER_RIBBON; i++, p++) {
+		const float u = fractf((float)i / PER_RIBBON + t * 0.045f);
+		const float turn = u * 8.5f + t * 0.35f, ripple = u * 21 + t;
+
+		*p = (struct ribbon_step){
+			.u = u, .radius = lerpf(2.75f, 0.25f, powf(u, 1.35f)),
+			.y = lerpf(3.35f, PORTAL_Y, u), .z = lerpf(2.6f, PORTAL_Z + 0.4f, u),
+			.turn = { cosf(turn), sinf(turn) }, .ripple = { cosf(ripple), sinf(ripple) },
+			.life = smooth(0, 0.10f, u), .cool = smooth(0.45f, 0.95f, u),
+		};
+	}
+}
+
+/* The points of ribbon r, whose phases follow from cos(a + b) and sin(a + b). */
+static void ribbon_path(vec3 *out, const struct ribbon_step *p, int r)
+{
+	const float a = PM_TAU * (float)r / RIBBONS, ca = cosf(a), sa = sinf(a);
+	const float b = (float)r * 2, cb = cosf(b), sb = sinf(b);
+
+	for (int i = 0; i < PER_RIBBON; i++, p++) {
+		const float rad = p->radius * (1 + 0.10f * (p->ripple[1] * cb + p->ripple[0] * sb));
+
+		out[i] = v3((p->turn[0] * ca - p->turn[1] * sa) * rad * 1.12f,
+			    p->y + (p->turn[1] * ca + p->turn[0] * sa) * rad, p->z);
+	}
 }
 
 /* All sprites of the frame. */
 static void build_glow(struct pm_app *a, struct portal *c)
 {
 	static struct pm_sprite spark[RIBBONS * PER_RIBBON], s[RIBBONS * PER_RIBBON + NUM_POINTS * 2 + NUM_SHARDS];
-	const float t = a->t;
+	const float t = a->t, st = sinf(t * 9), ct = cosf(t * 9);
+	struct ribbon_step step[PER_RIBBON];
 	uint32_t n = 0, k = 0;
 
+	ribbon_steps(step, t);
 	for (int r = 0; r < RIBBONS; r++) {
 		const vec3 near = r & 1 ? gold : r % 3 == 1 ? magenta : v3(1, 0.42f, 0.25f);
 		vec3 path[PER_RIBBON];
-		float along[PER_RIBBON];
 
-		for (int i = 0; i < PER_RIBBON; i++) {
-			along[i] = fractf((float)i / PER_RIBBON + t * 0.045f);
-			path[i] = ribbon_point(r, along[i], t);
-		}
+		ribbon_path(path, step, r);
 		for (int i = 0; i < PER_RIBBON; i++) {
 			const int next = (i + 1) % PER_RIBBON, prev = (i + PER_RIBBON - 1) % PER_RIBBON;
-			const float u = along[i], h = c->mote[r][i].bright, life = smooth(0, 0.10f, u);
-			const vec3 p = path[i], col = vlerp(near, v3(0.45f, 0.95f, 1), smooth(0.45f, 0.95f, u));
+			const struct mote *m = &c->mote[r][i];
+			const float u = step[i].u, h = m->bright, life = step[i].life;
+			const float off = 0.75f * (1 - 0.6f * u);
+			const vec3 p = path[i], col = vlerp(near, v3(0.45f, 0.95f, 1), step[i].cool);
 
 			/* the ribbon itself: stretched dashes that overlap into a streamer */
-			if (i & 1)
-				continue;
-			s[n++] = (struct pm_sprite){
-				.pos = p, .size = 0.10f + 0.07f * h, .stretch = 0.55f,
-				/* the last one before the wrap has no successor */
-				.axis = vnorm(along[next] > u ? vsub(path[next], p) : vsub(p, path[prev])),
-				.color = glow_argb(vmul(col, life * (0.50f + 0.38f * h))),
-			};
-		}
-		/* and sparks that scatter around it */
-		for (int i = 0; i < PER_RIBBON; i++) {
-			const float u = along[i], h = c->mote[r][i].bright, life = smooth(0, 0.10f, u);
-			const vec3 p = path[i], col = vlerp(near, v3(0.45f, 0.95f, 1), smooth(0.45f, 0.95f, u));
-			const float off = 0.75f * (1 - 0.6f * u);
-
+			if (!(i & 1))
+				s[n++] = (struct pm_sprite){
+					.pos = p, .size = 0.10f + 0.07f * h, .stretch = 0.55f,
+					/* the last one before the wrap has no successor */
+					.axis = vnorm(step[next].u > u ? vsub(path[next], p) : vsub(p, path[prev])),
+					.color = glow_argb(vmul(col, life * (0.50f + 0.38f * h))),
+				};
+			/* and sparks that scatter around it */
 			spark[k++] = (struct pm_sprite){
-				.pos = v3(p.x + c->mote[r][i].dx * off, p.y + c->mote[r][i].dy * off, p.z),
+				.pos = v3(p.x + m->dx * off, p.y + m->dy * off, p.z),
 				.size = 0.038f + 0.07f * h * h,
 				.color = glow_argb(vmul(vlerp(col, v3(1, 1, 1), 0.45f),
-							life * (0.70f + 0.30f * sinf(t * 9 + h * 40)))),
+							life * (0.70f + 0.30f * (st * m->flicker[0] + ct * m->flicker[1])))),
 			};
 		}
 	}
 	for (int i = 1; i < NUM_POINTS; i++) {
-		struct pm_lamp p = lamp(i, t);
+		const struct pm_lamp p = c->lamp[i];
 
 		s[n++] = (struct pm_sprite){ .pos = p.pos, .size = 1.0f, .color = glow_argb(vmul(p.color, 0.28f)) };
 		s[n++] = (struct pm_sprite){ .pos = p.pos, .size = 0.26f,
 					     .color = glow_argb(vlerp(p.color, v3(1, 1, 1), 0.6f)) };
 	}
 	for (int i = 0; i < NUM_SHARDS; i++) {
-		const cel_mat4 at = shard_matrix(i, t);
+		const float *at = c->shard_at[i].m;
 
-		s[n++] = (struct pm_sprite){ .pos = v3(at.m[3], at.m[7], at.m[11]), .size = 0.95f,
+		s[n++] = (struct pm_sprite){ .pos = v3(at[3], at[7], at[11]), .size = 0.95f,
 					     .color = glow_argb(vmul(shard_tint(i), 0.20f)) };
 	}
 	c->glow = pm_sprite_batch(a, &a->view, s, n);
@@ -907,7 +935,7 @@ static void build_glow(struct pm_app *a, struct portal *c)
 	s[n++] = (struct pm_sprite){ .pos = vadd(portal_pos, v3(0, 0, 1)), .size = 3.0f,
 				     .angle = PM_PI / 4 - t * 0.2f, .color = 0xffb08cff };
 	for (int i = 1; i < NUM_POINTS; i++) {
-		struct pm_lamp p = lamp(i, t);
+		const struct pm_lamp p = c->lamp[i];
 
 		s[n++] = (struct pm_sprite){ .pos = p.pos, .size = 0.62f, .angle = 0.3f,
 					     .color = glow_argb(vmul(p.color, 0.8f)) };
@@ -943,7 +971,7 @@ static void draw_glow(struct pm_app *a, struct portal *c, const cel_mat4 *view, 
 
 			if (k < 0.02f)
 				continue;
-			cel_set_combiner_colors(a->cb, argb(v3(k, k, k), 1), 0);
+			pm_combiner_colors(a, argb(v3(k, k, k), 1), 0);
 			m = pm_mul(vn, pm_trans(0, 0, -BAY * (float)i));
 			cel_matrix(a->cb, CEL_MAT_MV0, &m);
 			pm_draw(a, &c->shaft, PM_UV0 | PM_COLOR);
@@ -1049,6 +1077,8 @@ static void portal_frame(struct pm_app *a, void *priv)
 
 	for (int i = 0; i < NUM_POINTS; i++)
 		c->lamp[i] = lamp(i, t);
+	for (int i = 0; i < NUM_SHARDS; i++)
+		c->shard_at[i] = shard_matrix(i, t);
 	/* the mirror image only shows through the floor */
 	vp = pm_mul(a->proj, a->view);
 	pm_box_rect(a, &vp, v3(0, 0, scroll - BAY * (NUM_RIBS - 2) / 2),

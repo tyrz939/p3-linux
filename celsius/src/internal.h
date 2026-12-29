@@ -177,7 +177,11 @@ struct cel_backend_ops {
 	/* Fill offset, handle and map for buf->domain / buf->size. */
 	int (*buffer_init)(cel_device *dev, cel_buffer *buf, const struct cel_buffer_hint *hint);
 	void (*buffer_fini)(cel_device *dev, cel_buffer *buf);
-	/* Execute s, then signal fence. Fence 0: execute s and signal nothing. */
+	/*
+	 * Execute s, then signal fence. Fence 0: execute s and signal nothing.
+	 * After an error that may have left some of s with the GPU, dev->unfenced
+	 * is set.
+	 */
 	int (*submit)(cel_device *dev, const struct cel_stream *s, uint32_t fence);
 	int (*wait)(cel_device *dev, uint32_t fence, int64_t timeout_ns);
 };
@@ -193,6 +197,7 @@ struct cel_device {
 	uint32_t fence;		/* last one issued */
 	bool unfenced;		/* work was flushed after it */
 	uint32_t hw_serial;	/* counts command buffer streams, see cmdbuf.c */
+	uint64_t flip_cookie;	/* of the last page flip, see present.c */
 	char err[256];
 };
 
@@ -216,6 +221,8 @@ int cel_target_create_sharing(cel_device *dev, const cel_target_desc *desc, cel_
  * stays unfenced until the next submit or cel_wait_idle().
  */
 int cel_device_submit(cel_device *dev, const struct cel_stream *s, uint32_t *fence);
+/* A fence that covers everything submitted so far; 0 if there never was anything. */
+int cel_device_last_fence(cel_device *dev, uint32_t *fence);
 
 static inline uint32_t cel_dma_handle(cel_domain domain)
 {
@@ -225,6 +232,18 @@ static inline uint32_t cel_dma_handle(cel_domain domain)
 /* Smallest pitch >= bytes that a hardware tile region accepts. */
 uint32_t cel_tile_pitch(uint32_t bytes);
 uint32_t cel_format_cpp(cel_format f);	/* bytes per texel; 0 for DXT and NONE */
+
+/* What the validator knows about the 3D object's registers. All zero: nothing. */
+struct cel_regs {
+	uint32_t val[0x1000 / 4];
+	uint8_t set[0x1000 / 4];
+};
+/*
+ * cel_validate_pushbuf() for a stream that continues from *regs, which is then
+ * brought up to date. regs may be NULL.
+ */
+bool cel_validate_stream(const cel_device *dev, const uint32_t *dw, size_t n,
+			 struct cel_regs *regs, cel_validation *out);
 
 /* Bind objects and set all state no other call touches. */
 void cel_emit_init(struct cel_stream *s);
@@ -246,7 +265,10 @@ struct cel_ring {
 	 * that runs out.
 	 */
 	uint32_t cached_get;
+	/* The GPU has the start of a stream whose rest could not be sent. */
+	bool broken;
 	void *priv;
+	/* Anything >= size: the GPU is not in the ring. */
 	uint32_t (*get)(struct cel_ring *r);
 	void (*kick)(struct cel_ring *r, uint32_t put);
 	/* Called while waiting for space. Non-zero gives up. */
@@ -254,8 +276,18 @@ struct cel_ring {
 };
 
 /*
- * Copy a stream plus, unless fence is 0, SET_REFERENCE(fence). Kicks once,
- * or once per chunk if the stream has to be split (at packet borders).
+ * Rings are at least this large, so that any packet (up to 2048 dwords) fits into
+ * a chunk, which is a little less than half a ring.
+ */
+#define CEL_MIN_PUSH_SIZE	(32u << 10)
+
+/*
+ * Copy a stream of whole packets plus, unless fence is 0, SET_REFERENCE(fence).
+ * Kicks once, or once per chunk if the stream has to be split (at packet borders).
+ *
+ * -E2BIG (a packet is too large) and -EINVAL (the last one of a stream that needs
+ * splitting is cut off) come back before the GPU has seen anything. If it dies
+ * between two chunks, that error and -EIO from then on.
  */
 int cel_ring_submit(struct cel_ring *r, const uint32_t *dw, size_t n, uint32_t fence);
 

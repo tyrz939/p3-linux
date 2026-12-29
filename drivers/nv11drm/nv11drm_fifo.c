@@ -10,21 +10,30 @@
  */
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
+#include <linux/module.h>
 #include <linux/sched/signal.h>
 
-#include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_vma_manager.h>
 
 #include "nv11drm_drv.h"
 
-/* How long teardown and buffer frees wait for queued work before a GPU reset. */
-#define NV11_DRAIN_MS		2000
-
 /* Fence waits spin this long before sleeping, then back off between polls. */
 #define NV11_FENCE_SPIN_US	20
 #define NV11_FENCE_POLL_MIN_US	50
 #define NV11_FENCE_POLL_MAX_US	100
+
+static unsigned int nv11_hang_ms = 2000;
+module_param_named(hang_ms, nv11_hang_ms, uint, 0644);
+MODULE_PARM_DESC(hang_ms, "Reset the GPU after this long without progress on queued work, in ms (default: 2000, 0: only when a buffer or channel is freed)");
+
+/* The same limit for whoever has to wait for the GPU, watchdog or not. */
+static unsigned int nv11_hang_limit(void)
+{
+	unsigned int ms = READ_ONCE(nv11_hang_ms);
+
+	return ms ? clamp(ms, 100u, 60000u) : 2000;
+}
 
 /* ------------------------------------------------------------- engine level */
 
@@ -53,9 +62,15 @@ void nv11_fifo_init(struct nv11_device *nv)
 	nv_wr32(nv, NV_PFIFO_CACHES, 1);
 }
 
-/* nv04_fifo_pause(). Caller holds hw_lock. */
-void nv11_fifo_pause(struct nv11_device *nv)
+/*
+ * nv04_fifo_pause(). Caller holds hw_lock. False if the puller is stuck in a
+ * lookup: it may then still hand work to PGRAPH, so nothing that needs a quiet
+ * GPU may go on.
+ */
+bool nv11_fifo_pause(struct nv11_device *nv)
 {
+	bool ok;
+
 	nv_wr32(nv, NV_PFIFO_CACHES, 0);
 	nv_mask(nv, NV_PFIFO_CACHE1_PULL0, NV_PFIFO_CACHE1_PULL0_ACCESS, 0);
 
@@ -64,11 +79,12 @@ void nv11_fifo_pause(struct nv11_device *nv)
 	 * instance behind and hand it to PGRAPH after the restart. Wait for the
 	 * lookup to finish, then invalidate its result.
 	 */
-	nv_poll(NV11_ATOMIC_IDLE_US, !(nv_rd32(nv, NV_PFIFO_CACHE1_PULL0) &
-				       NV_PFIFO_CACHE1_PULL0_HASH_BUSY));
+	ok = nv_poll(NV11_ATOMIC_IDLE_US, !(nv_rd32(nv, NV_PFIFO_CACHE1_PULL0) &
+					    NV_PFIFO_CACHE1_PULL0_HASH_BUSY));
 	if (nv_rd32(nv, NV_PFIFO_CACHE1_PULL0) & NV_PFIFO_CACHE1_PULL0_HASH_FAILED)
 		nv_wr32(nv, NV_PFIFO_INTR_0, NV_PFIFO_INTR_CACHE_ERROR);
 	nv_wr32(nv, NV_PFIFO_CACHE1_HASH, 0);
+	return ok;
 }
 
 /* nv04_fifo_start(). Caller holds hw_lock. */
@@ -81,9 +97,10 @@ void nv11_fifo_resume(struct nv11_device *nv)
 
 /*
  * Stop all fetching for good (shutdown, unload, engine reset): no new channel
- * switches, stop the pusher and let its outstanding bus reads finish, let the
- * puller empty CACHE1 and the runout area, then stop the puller too. Every
- * wait is bounded, so this also works on a hung GPU. Caller holds hw_lock.
+ * switches, stop the pusher and let its outstanding bus reads finish, then stop
+ * the puller too. Whatever CACHE1 still holds is lost; callers that care have
+ * drained the channel. Every wait is bounded, so this also works on a hung GPU.
+ * Process context, nv->lock held, interrupts masked by nv11_irq_hold().
  */
 void nv11_fifo_halt(struct nv11_device *nv)
 {
@@ -94,9 +111,7 @@ void nv11_fifo_halt(struct nv11_device *nv)
 	nv_poll(1000, !(nv_rd32(nv, NV_PFIFO_CACHE1_DMA_PUSH) & NV_PFIFO_CACHE1_DMA_PUSH_BUSY));
 	nv_wr32(nv, NV_PFIFO_CACHE1_PUSH0, 0);
 
-	nv_poll(10000, nv_rd32(nv, NV_PFIFO_CACHE1_STATUS) & NV_PFIFO_CACHE1_STATUS_EMPTY);
-	nv_poll(1000, nv_rd32(nv, NV_PFIFO_RUNOUT_STATUS) & NV_PFIFO_RUNOUT_STATUS_EMPTY);
-	nv11_fifo_pause(nv);
+	nv11_fifo_pause(nv);	/* the reset that follows ends a stuck lookup */
 
 	nv_wr32(nv, NV_PFIFO_MODE, 0);
 	nv_wr32(nv, NV_PFIFO_INTR_EN_0, 0);
@@ -111,11 +126,10 @@ static void nv11_fifo_cache_error(struct nv11_device *nv, u32 chid, u32 get)
 	u32 slot = (get & 0x7ff) >> 2;
 	u32 mthd = nv_rd32(nv, NV_PFIFO_CACHE1_METHOD(slot));
 	u32 data = nv_rd32(nv, NV_PFIFO_CACHE1_DATA(slot));
+	const u32 arg[] = { chid, mthd, data };
 
 	atomic_inc(&nv->fifo_errors);
-	drm_err_ratelimited(&nv->drm, "PFIFO CACHE_ERROR ch %u subc %u mthd %04x data %08x%s\n",
-			    chid, (mthd >> 13) & 7, mthd & 0x1ffc, data,
-			    (mthd & 0x1ffc) == 0 ? " (bind of an unknown object handle?)" : "");
+	nv11_fault(nv, NV11_FAULT_CACHE, arg, ARRAY_SIZE(arg));
 
 	/* Skip the offending method and go on. */
 	nv_wr32(nv, NV_PFIFO_CACHE1_DMA_PUSH, 0);
@@ -133,25 +147,23 @@ static void nv11_fifo_cache_error(struct nv11_device *nv, u32 chid, u32 get)
 
 static void nv11_fifo_dma_pusher(struct nv11_device *nv, u32 chid)
 {
-	static const char * const err[] = {
-		"NONE", "CALL_SUBR_ACTIVE", "INVALID_MTHD", "RET_SUBR_INACTIVE",
-		"INVALID_CMD", "IB_EMPTY", "MEM_FAULT", "UNK",
-	};
 	u32 get = nv_rd32(nv, NV_PFIFO_CACHE1_DMA_GET);
 	u32 put = nv_rd32(nv, NV_PFIFO_CACHE1_DMA_PUT);
 	u32 push = nv_rd32(nv, NV_PFIFO_CACHE1_DMA_PUSH);
 	u32 state = nv_rd32(nv, NV_PFIFO_CACHE1_DMA_STATE);
+	const u32 arg[] = { chid, get, put, state, push };
 
 	atomic_inc(&nv->fifo_errors);
-	drm_err_ratelimited(&nv->drm,
-			    "PFIFO DMA_PUSHER ch %u get %08x put %08x state %08x (%s) push %08x\n",
-			    chid, get, put, state, err[state >> 29], push);
 
-	/* The rest of the stream is lost, and with it any fence it contained. */
+	/*
+	 * The rest of the stream is lost, and with it any fence it contained.
+	 * nv11_fault_work() takes the channel down.
+	 */
 	if (get != put)
 		nv_wr32(nv, NV_PFIFO_CACHE1_DMA_GET, put);
 	if (nv->chan.active && nv->chan.chid == chid)
 		WRITE_ONCE(nv->chan.dead, true);
+	nv11_fault(nv, NV11_FAULT_PUSHER, arg, ARRAY_SIZE(arg));
 
 	nv_wr32(nv, NV_PFIFO_CACHE1_DMA_STATE, 0);
 	nv_wr32(nv, NV_PFIFO_CACHE1_DMA_PUSH, NV_PFIFO_CACHE1_DMA_PUSH_ACCESS);
@@ -185,12 +197,40 @@ void nv11_fifo_intr(struct nv11_device *nv)
 		stat &= ~NV_PFIFO_INTR_SEMAPHORE;
 	}
 	if (stat) {
-		drm_warn(&nv->drm, "PFIFO unhandled intr %08x, masking\n", stat);
+		nv11_fault(nv, NV11_FAULT_FIFO, &stat, 1);
 		nv_mask(nv, NV_PFIFO_INTR_EN_0, stat, 0);
 		nv_wr32(nv, NV_PFIFO_INTR_0, stat);
 	}
 
 	nv_wr32(nv, NV_PFIFO_CACHES, reassign);
+}
+
+/* Process context. */
+void nv11_fifo_report(struct nv11_device *nv, const struct nv11_fault *f)
+{
+	static const char * const err[] = {
+		"NONE", "CALL_SUBR_ACTIVE", "INVALID_MTHD", "RET_SUBR_INACTIVE",
+		"INVALID_CMD", "IB_EMPTY", "MEM_FAULT", "UNK",
+	};
+	const u32 *arg = f->arg;
+
+	switch (f->kind) {
+	case NV11_FAULT_CACHE:
+		drm_err_ratelimited(&nv->drm,
+				    "PFIFO CACHE_ERROR ch %u subc %u mthd %04x data %08x%s\n",
+				    arg[0], (arg[1] >> 13) & 7, arg[1] & 0x1ffc, arg[2],
+				    (arg[1] & 0x1ffc) == 0 ?
+				    " (bind of an unknown object handle?)" : "");
+		break;
+	case NV11_FAULT_PUSHER:
+		drm_err_ratelimited(&nv->drm,
+				    "PFIFO DMA_PUSHER ch %u get %08x put %08x state %08x (%s) push %08x\n",
+				    arg[0], arg[1], arg[2], arg[3], err[arg[3] >> 29], arg[4]);
+		break;
+	default:
+		drm_warn(&nv->drm, "PFIFO unhandled intr %08x, masked\n", arg[0]);
+		break;
+	}
 }
 
 /* ------------------------------------------------------------ channel setup */
@@ -259,25 +299,39 @@ static void nv11_channel_del_objects(struct nv11_device *nv)
 {
 	struct nv11_channel *ch = &nv->chan;
 
-	nv11_ramht_remove_channel(nv, ch->chid);
+	while (ch->nr_ht)
+		nv11_ramht_remove(nv, ch->ht_slot[--ch->nr_ht]);
 	while (ch->nr_obj)
 		nv11_inst_del(&ch->obj[--ch->nr_obj]);
 }
 
-static int nv11_channel_add_objects(struct nv11_device *nv)
+static int nv11_channel_add_handle(struct nv11_device *nv, u32 handle, u32 engine, u32 inst)
 {
 	struct nv11_channel *ch = &nv->chan;
-	unsigned int i;
-	int ret;
+	int slot = nv11_ramht_insert(nv, ch->chid, handle, engine, inst);
 
-	ret = nv11_ramht_insert(nv, ch->chid, NV11_HANDLE_DMA_VRAM, NV_RAMHT_ENGINE_SW,
-				nv11_dma_inst(nv, NV11_DOMAIN_VRAM_LOW));
-	if (!ret)
-		ret = nv11_ramht_insert(nv, ch->chid, NV11_HANDLE_DMA_AGP, NV_RAMHT_ENGINE_SW,
-					nv11_dma_inst(nv, NV11_DOMAIN_AGP));
-	if (!ret)
-		ret = nv11_ramht_insert(nv, ch->chid, NV11_HANDLE_DMA_NOTIFY, NV_RAMHT_ENGINE_SW,
-					nv->dma_notify.node.start);
+	if (slot < 0)
+		return slot;
+	ch->ht_slot[ch->nr_ht++] = slot;
+	return 0;
+}
+
+static int nv11_channel_add_objects(struct nv11_device *nv)
+{
+	const struct {
+		u32 handle;
+		u32 inst;
+	} dma[NV11_CHAN_HANDLES - NV11_CHAN_OBJECTS] = {
+		{ NV11_HANDLE_DMA_VRAM, nv11_dma_inst(nv, NV11_DOMAIN_VRAM_LOW) },
+		{ NV11_HANDLE_DMA_AGP, nv11_dma_inst(nv, NV11_DOMAIN_AGP) },
+		{ NV11_HANDLE_DMA_NOTIFY, nv->dma_notify.node.start },
+	};
+	struct nv11_channel *ch = &nv->chan;
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; !ret && i < ARRAY_SIZE(dma); i++)
+		ret = nv11_channel_add_handle(nv, dma[i].handle, NV_RAMHT_ENGINE_SW, dma[i].inst);
 
 	for (i = 0; !ret && i < ARRAY_SIZE(nv11_objects); i++) {
 		struct nv11_inst *obj = &ch->obj[i];
@@ -287,8 +341,8 @@ static int nv11_channel_add_objects(struct nv11_device *nv)
 			break;
 		ch->nr_obj++;
 		nv_wi32(nv, obj->node.start, nv11_objects[i].class);
-		ret = nv11_ramht_insert(nv, ch->chid, nv11_objects[i].handle,
-					NV_RAMHT_ENGINE_GR, obj->node.start);
+		ret = nv11_channel_add_handle(nv, nv11_objects[i].handle, NV_RAMHT_ENGINE_GR,
+					      obj->node.start);
 	}
 
 	if (ret)
@@ -394,6 +448,7 @@ static void nv11_channel_stop(struct nv11_device *nv)
 	nv_mask(nv, NV_PFIFO_MODE, BIT(chid), 0);
 
 	nv11_gr_unload_context(nv);
+	WRITE_ONCE(nv->gr_load, false);
 	nv_wr32(nv, NV_PFIFO_CACHES, 1);
 	spin_unlock_irqrestore(&nv->hw_lock, flags);
 
@@ -407,40 +462,160 @@ static bool nv11_channel_idle(struct nv11_device *nv)
 
 	if (!nv->chan.stopped)
 		nv11_channel_get_put(nv, &get, &put);
-	return get == put &&
+	/* A method that waits for its context shows up in none of the others. */
+	return !READ_ONCE(nv->gr_load) && get == put &&
 	       (nv_rd32(nv, NV_PFIFO_CACHE1_STATUS) & NV_PFIFO_CACHE1_STATUS_EMPTY) &&
 	       !nv_rd32(nv, NV_PGRAPH_STATUS);
 }
 
-/* Sleeps, so never under hw_lock. False if still busy after NV11_DRAIN_MS. */
-static bool nv11_channel_drain(struct nv11_device *nv)
+static void nv11_progress_read(struct nv11_device *nv, struct nv11_progress *p)
 {
-	ktime_t end = ktime_add_ms(ktime_get(), NV11_DRAIN_MS);
+	u32 put;
 
+	nv11_channel_get_put(nv, &p->get, &put);
+	p->ref = nv11_channel_reference(nv);
+	p->cache_get = nv_rd32(nv, NV_PFIFO_CACHE1_GET);
+	p->cache_put = nv_rd32(nv, NV_PFIFO_CACHE1_PUT);
+	p->gr_status = nv_rd32(nv, NV_PGRAPH_STATUS);
+}
+
+/*
+ * Wait for the queue to run dry. A long queue is no hang as long as it moves,
+ * but one that loops forever is, so there is a limit on the whole as well.
+ * False if either expired. Sleeps, so never under hw_lock.
+ *
+ * nv11_fault_work() cannot load a context that PGRAPH asks for meanwhile: it needs
+ * nv->lock, which our caller holds. The queue would never move, so do it here.
+ */
+static bool nv11_channel_drain(struct nv11_device *nv, unsigned int ms)
+{
+	struct nv11_progress seen, now;
+	ktime_t start = ktime_get(), since = start;
+
+	nv11_progress_read(nv, &seen);
 	for (;;) {
-		bool late = ktime_after(ktime_get(), end);
+		ktime_t t = ktime_get();
 
+		if (READ_ONCE(nv->gr_load)) {
+			if (!nv11_gr_load_context(nv, nv->chan.chid))
+				return false;
+			since = t;
+		}
 		if (nv11_channel_idle(nv))
 			return true;
-		if (late)
+		nv11_progress_read(nv, &now);
+		if (memcmp(&seen, &now, sizeof(now))) {
+			seen = now;
+			since = t;
+		}
+		if (ktime_ms_delta(t, since) >= ms || ktime_ms_delta(t, start) >= 5 * (s64)ms)
 			return false;
 		usleep_range(50, 200);
 	}
 }
 
-static void nv11_channel_report_hang(struct nv11_device *nv)
+/*
+ * The channel is beyond help: take the doorbell away, stop it, reset both
+ * engines and tell everybody who waits. What is left is an idle GPU and a
+ * client that gets -EIO until it frees the channel. Caller holds nv->lock.
+ */
+void nv11_channel_kill(struct nv11_device *nv, const char *why)
 {
-	u32 chid = nv->chan.chid;
+	struct nv11_progress p;
 	u32 get, put;
 
+	nv11_progress_read(nv, &p);
 	nv11_channel_get_put(nv, &get, &put);
 	drm_err(&nv->drm,
-		"channel %u hung: get %08x put %08x ref %08x cache1 %08x pgraph %08x, resetting\n",
-		chid, get, put,
-		nv11_channel_reference(nv),
-		nv_rd32(nv, NV_PFIFO_CACHE1_STATUS),
-		nv_rd32(nv, NV_PGRAPH_STATUS));
+		"channel %u %s: get %08x put %08x ref %08x cache1 %03x/%03x status %08x pgraph %08x, resetting\n",
+		nv->chan.chid, why, get, put, p.ref, p.cache_get, p.cache_put,
+		nv_rd32(nv, NV_PFIFO_CACHE1_STATUS), p.gr_status);
+
+	WRITE_ONCE(nv->chan.dead, true);
+	nv11_channel_stop(nv);
+	nv11_engine_reset(nv);
+	wake_up_all(&nv->fence_wq);
 }
+
+/*
+ * Hold off new submissions and wait up to @ms without progress for the queued
+ * ones. The next doorbell access faults and waits for nv->lock, which the
+ * caller holds, in nv11_vm_fault(). Without this a busy client could keep the
+ * queue from ever running dry, or submit just after it was seen empty.
+ */
+bool nv11_channel_freeze(struct nv11_device *nv, unsigned int ms)
+{
+	struct nv11_channel *ch = &nv->chan;
+
+	if (nv->halted || !ch->active || ch->stopped)
+		return true;
+	drm_vma_node_unmap(&ch->userd->base.vma_node, nv->drm.anon_inode->i_mapping);
+	return nv11_channel_drain(nv, ms);
+}
+
+/*
+ * Make the GPU let go of everything: not just PGRAPH, but also commands still
+ * waiting in the pushbuffer or CACHE1. If it does not, reset it: a dead client
+ * is better than stray DMA into freed pages. Either way the GPU is idle on
+ * return and stays so until the caller drops nv->lock. False if the client did
+ * not survive.
+ */
+bool nv11_gpu_quiet(struct nv11_device *nv)
+{
+	if (nv11_channel_freeze(nv, nv11_hang_limit()))
+		return true;
+	atomic_inc(&nv->hangs);
+	nv11_channel_kill(nv, "hung");
+	return false;
+}
+
+/* ---------------------------------------------------------------- watchdog */
+
+static void nv11_watchdog_arm(struct nv11_device *nv)
+{
+	mod_delayed_work(system_long_wq, &nv->watchdog,
+			 msecs_to_jiffies(nv11_hang_limit() / 4));
+}
+
+/*
+ * Nothing on this chip reports a hang, and a client that waits without a
+ * timeout would never find out. Look at the live channel every now and then:
+ * with work outstanding, something between DMA_GET and PGRAPH has to move.
+ */
+void nv11_watchdog(struct work_struct *work)
+{
+	struct nv11_device *nv = container_of(to_delayed_work(work), struct nv11_device, watchdog);
+	struct nv11_channel *ch = &nv->chan;
+	struct nv11_progress now;
+	ktime_t t;
+	bool idle;
+
+	mutex_lock(&nv->lock);
+	if (nv->halted || !ch->active || ch->stopped)
+		goto out;	/* the next channel starts it again */
+
+	t = ktime_get();
+	idle = nv11_channel_idle(nv);
+	nv11_progress_read(nv, &now);
+	/* Work that arrived after an idle check gets the full time, too. */
+	if (idle || nv->wd.idle || nv->wd.gen != ch->gen ||
+	    memcmp(&nv->wd.seen, &now, sizeof(now))) {
+		nv->wd.gen = ch->gen;
+		nv->wd.idle = idle;
+		nv->wd.since = t;
+		nv->wd.seen = now;
+	} else if (READ_ONCE(nv11_hang_ms) &&
+		   ktime_ms_delta(t, nv->wd.since) >= nv11_hang_limit()) {
+		atomic_inc(&nv->hangs);
+		nv11_channel_kill(nv, "made no progress");
+		goto out;
+	}
+	nv11_watchdog_arm(nv);
+out:
+	mutex_unlock(&nv->lock);
+}
+
+/* ---------------------------------------------------------------- lifetime */
 
 /*
  * Tear down the active channel. Caller holds nv->lock and must put the returned
@@ -462,17 +637,12 @@ static struct nv11_bo *nv11_channel_destroy(struct nv11_device *nv)
 	drm_vma_node_unmap(vma, nv->drm.anon_inode->i_mapping);
 
 	if (!nv->halted) {
-		bool idle = nv11_channel_drain(nv);
-
-		if (!idle)
-			nv11_channel_report_hang(nv);
-
+		nv11_gpu_quiet(nv);
 		nv11_channel_stop(nv);
-		if (!idle)
-			nv11_engine_reset(nv);
 		nv11_channel_del_objects(nv);
 	} else {
 		/* PFIFO is off for good; only the bookkeeping is left. */
+		ch->nr_ht = 0;
 		while (ch->nr_obj)
 			nv11_inst_del(&ch->obj[--ch->nr_obj]);
 	}
@@ -506,41 +676,6 @@ void nv11_channel_release(struct nv11_device *nv, struct drm_file *file)
 		drm_gem_object_put(&push->base);
 }
 
-/*
- * Make sure the GPU is done with memory that is about to be handed back to the
- * system: not just PGRAPH, but also commands still waiting in the pushbuffer or
- * CACHE1. If it does not get there, reset it: a dead client is better than
- * stray DMA into freed pages. Takes nv->lock and may sleep.
- */
-bool nv11_gpu_sync(struct nv11_device *nv)
-{
-	struct nv11_channel *ch = &nv->chan;
-	bool idle = true;
-
-	mutex_lock(&nv->lock);
-	if (nv->halted || !ch->active || nv11_channel_idle(nv))
-		goto out;
-
-	/*
-	 * Hold off new submissions, or a busy client could keep the queue from
-	 * ever running dry and be mistaken for a hang. The next doorbell access
-	 * faults, waits for nv->lock in nv11_vm_fault() and then carries on.
-	 */
-	drm_vma_node_unmap(&ch->userd->base.vma_node, nv->drm.anon_inode->i_mapping);
-
-	idle = nv11_channel_drain(nv);
-	if (!idle) {
-		nv11_channel_report_hang(nv);
-		WRITE_ONCE(ch->dead, true);
-		nv11_channel_stop(nv);
-		nv11_engine_reset(nv);
-		wake_up_all(&nv->fence_wq);
-	}
-out:
-	mutex_unlock(&nv->lock);
-	return idle;
-}
-
 /* ------------------------------------------------------------------ ioctls */
 
 int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
@@ -555,7 +690,7 @@ int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *
 
 	if (args->flags)
 		return -EINVAL;
-	if (!drm_dev_enter(drm, &idx))
+	if (!nv11_hw_enter(nv, &idx))
 		return -ENODEV;
 
 	gem = drm_gem_object_lookup(file, args->push_handle);
@@ -585,9 +720,16 @@ int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *
 	if (ret)
 		goto put_userd;
 	ret = nv11_channel_add_objects(nv);
-	if (ret) {
-		drm_vma_node_revoke(&userd->base.vma_node, file);
-		goto put_userd;
+	if (ret)
+		goto revoke;
+	if (!nv11_gr_load_context(nv, ch->chid)) {
+		drm_err(&nv->drm, "PGRAPH is busy without a channel, resetting\n");
+		nv11_engine_reset(nv);
+		if (!nv11_gr_load_context(nv, ch->chid)) {
+			nv11_channel_del_objects(nv);
+			ret = -EIO;
+			goto revoke;
+		}
 	}
 
 	spin_lock_irqsave(&nv->hw_lock, flags);
@@ -600,6 +742,7 @@ int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *
 	spin_unlock_irqrestore(&nv->hw_lock, flags);
 
 	nv11_channel_start(nv, push->node.start, nv11_dma_inst(nv, push->domain));
+	nv11_watchdog_arm(nv);
 
 	args->chid = ch->chid;
 	args->userd_size = NV11_USERD_SIZE;
@@ -607,16 +750,18 @@ int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *
 	args->push_offset = push->node.start;
 
 	mutex_unlock(&nv->lock);
-	drm_dev_exit(idx);
+	nv11_hw_exit(nv, idx);
 	return 0;
 
+revoke:
+	drm_vma_node_revoke(&userd->base.vma_node, file);
 put_userd:
 	drm_gem_object_put(&userd->base);
 unlock:
 	mutex_unlock(&nv->lock);
 	drm_gem_object_put(gem);
 exit:
-	drm_dev_exit(idx);
+	nv11_hw_exit(nv, idx);
 	return ret;
 }
 
@@ -629,7 +774,7 @@ int nv11_channel_free_ioctl(struct drm_device *drm, void *data, struct drm_file 
 
 	if (args->pad)
 		return -EINVAL;
-	if (!drm_dev_enter(drm, &idx))
+	if (!nv11_hw_enter(nv, &idx))
 		return -ENODEV;
 
 	mutex_lock(&nv->lock);
@@ -639,7 +784,7 @@ int nv11_channel_free_ioctl(struct drm_device *drm, void *data, struct drm_file 
 	if (push)
 		drm_gem_object_put(&push->base);
 
-	drm_dev_exit(idx);
+	nv11_hw_exit(nv, idx);
 	return push ? 0 : -ENOENT;
 }
 
@@ -653,42 +798,63 @@ static int nv11_wait_broken(struct nv11_device *nv, u32 gen)
 	return 0;
 }
 
+/*
+ * Read the fence. The device may go away while a client sleeps, so only the
+ * register access itself is inside nv11_hw_enter(): held across the sleep, it
+ * would make shutdown wait for a fence that nobody will ever signal.
+ */
+static int nv11_fence_read(struct nv11_device *nv, u32 gen, u32 *ref)
+{
+	int idx, ret;
+
+	if (!nv11_hw_enter(nv, &idx))
+		return -ENODEV;
+	ret = nv11_wait_broken(nv, gen);
+	*ref = nv11_channel_reference(nv);
+	nv11_hw_exit(nv, idx);
+	return ret;
+}
+
+/* Time to stop sleeping? Reached, dead and unplugged all count. */
+static bool nv11_fence_done(struct nv11_device *nv, u32 gen, u32 fence)
+{
+	u32 ref = 0;
+
+	return nv11_fence_read(nv, gen, &ref) || (s32)(ref - fence) >= 0;
+}
+
 int nv11_wait_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct nv11_device *nv = to_nv11(drm);
 	struct drm_nv11_wait_fence *args = data;
 	bool forever = args->timeout_ns < 0;
-	unsigned int spin = NV11_FENCE_SPIN_US;
 	unsigned int poll_us = NV11_FENCE_POLL_MIN_US;
-	ktime_t end = 0;
-	u32 chid, gen;
-	int idx, ret;
+	ktime_t start = ktime_get(), spin_end = ktime_add_us(start, NV11_FENCE_SPIN_US);
+	ktime_t end = forever ? KTIME_MAX : ktime_add_safe(start, args->timeout_ns);
+	u32 gen;
+	int ret;
 
 	if (args->pad)
 		return -EINVAL;
-	if (!drm_dev_enter(drm, &idx))
-		return -ENODEV;
 
 	mutex_lock(&nv->lock);
-	chid = nv->chan.chid;
 	gen = nv->chan.gen;
-	ret = nv->chan.active && nv->chan.owner == file && args->chid == chid ? 0 : -ENOENT;
+	ret = nv->halted ? -ENODEV :
+	      nv->chan.active && nv->chan.owner == file && args->chid == nv->chan.chid ? 0 :
+	      -ENOENT;
 	mutex_unlock(&nv->lock);
 	if (ret)
-		goto exit;
-
-	if (!forever)
-		end = ktime_add_safe(ktime_get(), args->timeout_ns);
+		return ret;
 
 	for (;;) {
-		s64 left = forever ? S64_MAX : ktime_to_ns(ktime_sub(end, ktime_get()));
-
 		/*
 		 * Read the clock before the reference, so that a wait which was
 		 * preempted past its deadline still sees a reached fence.
 		 */
-		ret = nv11_wait_broken(nv, gen);
-		args->reference = nv11_channel_reference(nv);
+		ktime_t now = ktime_get();
+
+		ret = nv11_fence_read(nv, gen, &args->reference);
+		/* A fence reached before the channel died still counts. */
 		if (ret != -ENODEV && READ_ONCE(nv->chan.gen) == gen &&
 		    (s32)(args->reference - args->fence) >= 0) {
 			ret = 0;
@@ -696,23 +862,21 @@ int nv11_wait_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 		}
 		if (ret)
 			break;
-		if (left <= 0) {
+		if (ktime_compare(now, end) >= 0) {
 			ret = -ETIME;
 			break;
 		}
 
-		if (spin) {
-			spin--;
-			udelay(1);
+		if (ktime_before(now, spin_end)) {
+			cpu_relax();
 			continue;
 		}
 
 		/* REFERENCE raises no interrupt, so poll with a growing period.
 		 * A NOTIFY method or an error interrupt ends the sleep early. */
 		ret = wait_event_interruptible_hrtimeout(nv->fence_wq,
-			(s32)(nv11_channel_reference(nv) - args->fence) >= 0 ||
-			nv11_wait_broken(nv, gen),
-			ns_to_ktime(min_t(s64, left, poll_us * NSEC_PER_USEC)));
+			nv11_fence_done(nv, gen, args->fence),
+			min_t(ktime_t, ktime_sub(end, now), ns_to_ktime(poll_us * NSEC_PER_USEC)));
 		if (ret == -ERESTARTSYS)
 			break;
 		poll_us = min(poll_us * 2, NV11_FENCE_POLL_MAX_US);
@@ -721,7 +885,5 @@ int nv11_wait_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 	/* A restarted or repeated call continues with the time that is left. */
 	if (!forever)
 		args->timeout_ns = max_t(s64, 0, ktime_to_ns(ktime_sub(end, ktime_get())));
-exit:
-	drm_dev_exit(idx);
 	return ret;
 }

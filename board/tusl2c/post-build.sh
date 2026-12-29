@@ -15,27 +15,43 @@ if [ -f "$TARGET_DIR/etc/inittab" ] && ! grep -q '^ttyS0::' "$TARGET_DIR/etc/ini
   echo 'ttyS0::respawn:/sbin/getty -L ttyS0 115200 vt100' >> "$TARGET_DIR/etc/inittab"
 fi
 
-# 3. Persist dev SSH host key across flashes/ISO/VM runs (gitignored in repo root)
-HOST_KEY="$REPO_DIR/.ssh_host_ed25519_key"
-if [ ! -f "$HOST_KEY" ]; then
-  ssh-keygen -q -t ed25519 -N "" -f "$HOST_KEY"
-fi
+# 3. SSH host keys: by default leave /etc/ssh/ssh_host_* absent so each installation generates
+#    unique host keys on first boot. Set P3_DEV_HOST_KEY=1 only for local dev/QEMU convenience.
 mkdir -p "$TARGET_DIR/etc/ssh"
-cp -f "$HOST_KEY" "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key"
-cp -f "${HOST_KEY}.pub" "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key.pub"
-chmod 600 "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key"
-chmod 644 "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key.pub"
+if [ "${P3_DEV_HOST_KEY:-0}" = "1" ]; then
+  HOST_KEY="$REPO_DIR/.ssh_host_ed25519_key"
+  if [ ! -f "$HOST_KEY" ]; then
+    ssh-keygen -q -t ed25519 -N "" -f "$HOST_KEY"
+  fi
+  cp -f "$HOST_KEY" "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key"
+  cp -f "${HOST_KEY}.pub" "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key.pub"
+  chmod 600 "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key"
+  chmod 644 "$TARGET_DIR/etc/ssh/ssh_host_ed25519_key.pub"
+else
+  rm -f "$TARGET_DIR/etc/ssh/ssh_host_"*
+fi
 
-# 4. Bake host SSH public key into /root/.ssh/authorized_keys if provided
+# 4. Bake host SSH public key into /root/.ssh/authorized_keys if provided (clean stale file otherwise)
 if [ -s "$REPO_DIR/.ssh_authorized_keys" ]; then
   mkdir -p "$TARGET_DIR/root/.ssh"
   cp -f "$REPO_DIR/.ssh_authorized_keys" "$TARGET_DIR/root/.ssh/authorized_keys"
   chmod 700 "$TARGET_DIR/root/.ssh"
   chmod 600 "$TARGET_DIR/root/.ssh/authorized_keys"
+else
+  rm -f "$TARGET_DIR/root/.ssh/authorized_keys"
 fi
 
 # 5. Install out-of-tree nv11drm.ko and P3Mark 2001 binary when built
-KVER=$(ls -1 "$TARGET_DIR/lib/modules" 2>/dev/null | head -n 1 || true)
+KVER=""
+for kr in "$REPO_DIR"/output/build/linux-*/include/config/kernel.release; do
+  if [ -f "$kr" ]; then
+    KVER=$(cat "$kr")
+    break
+  fi
+done
+if [ -z "$KVER" ]; then
+  KVER=$(ls -1 "$TARGET_DIR/lib/modules" 2>/dev/null | head -n 1 || true)
+fi
 if [ -n "$KVER" ] && [ -f "$REPO_DIR/drivers/nv11drm/nv11drm.ko" ]; then
   mkdir -p "$TARGET_DIR/lib/modules/$KVER/extra"
   cp -f "$REPO_DIR/drivers/nv11drm/nv11drm.ko" "$TARGET_DIR/lib/modules/$KVER/extra/nv11drm.ko"

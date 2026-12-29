@@ -139,6 +139,8 @@ enum {
 #define PM_BILINEAR	CEL_FILTER_LINEAR_MIP_NEAREST
 
 struct pm_img pm_img_new(uint32_t w, uint32_t h);
+/* A8R8G8B8 to DXT1 blocks, or with alpha to DXT5 ones: 8 or 16 bytes per 4x4 texels. */
+void pm_dxt_encode(const uint32_t *px, uint32_t w, uint32_t h, bool alpha, uint8_t *out);
 /* Upload with mipmaps; frees the image. */
 cel_texture *pm_texture(struct pm_app *a, struct pm_img img, uint32_t flags);
 /* Tangent-space normal map from a wrapping height field; alpha = gloss (or 1). */
@@ -320,6 +322,7 @@ struct pm_app {
 	cel_fog sent_fog;
 	bool scissored;
 	int sx, sy, sw, sh;
+	const struct pm_state *in_effect;	/* bound, and nothing of it overridden since */
 	const struct pm_gmesh *bound;
 	uint32_t bound_mask;
 	uint32_t attr_bytes[CEL_NUM_ATTRS];
@@ -389,7 +392,10 @@ void pm_blit(struct pm_app *a, cel_target *dst, int dx, int dy, cel_target *src,
 	     int w, int h);
 void pm_copy(struct pm_app *a, cel_buffer *dst, uint32_t dst_offset, uint32_t src_offset,
 	     uint32_t bytes);	/* from the vertex stream */
+/* Does nothing if s is still in effect. What overrides a part of it has to go through these. */
 void pm_bind(struct pm_app *a, const struct pm_state *s);
+void pm_stencil(struct pm_app *a, const cel_stencil *st);
+void pm_combiner_colors(struct pm_app *a, uint32_t color0, uint32_t color1);
 void pm_lights(struct pm_app *a, uint32_t n, const cel_light *l);
 void pm_attrs_off(struct pm_app *a);
 void pm_attr(struct pm_app *a, cel_attr attr, cel_buffer *buf, uint32_t offset, uint32_t stride,

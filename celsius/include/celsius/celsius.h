@@ -53,7 +53,7 @@ typedef enum cel_backend {
 typedef struct cel_device_desc {
 	cel_backend backend;
 	const char *drm_path;	/* NULL: probe /dev/dri/card0..7 */
-	uint32_t push_size;	/* pushbuffer ring in bytes, 0 = 1 MiB */
+	uint32_t push_size;	/* pushbuffer ring in bytes, at least 32 KiB; 0 = 1 MiB */
 	uint32_t sw_vram_size;	/* SW only, 0 = 32 MiB */
 	uint32_t sw_agp_size;	/* SW only, 0 = 32 MiB */
 	/* Run cel_validate_pushbuf() on every submit and reject bad streams. */
@@ -230,7 +230,7 @@ int cel_target_screenshot(cel_target *target, const char *path);
 /* =============================================================== display */
 
 /*
- * Fullscreen output on the monitor, double buffered, for the kernel backends:
+ * Fullscreen output on the monitor for the kernel backends:
  *
  *	cel_display_open(dev, 640, 480, CEL_FMT_X8R8G8B8, &disp);
  *	while (running) {
@@ -239,6 +239,11 @@ int cel_target_screenshot(cel_target *target, const char *path);
  *		cel_display_present(disp, true);
  *	}
  *	cel_display_close(disp);
+ *
+ * Frames are pipelined: the CPU records one while the GPU draws the one before and
+ * the screen shows the one before that. What the CPU writes and the GPU reads, such
+ * as streamed vertices, therefore needs a copy per frame in flight; before writing
+ * to one again, wait for the fence of the cel_submit() that last used it.
  *
  * On nv11drm 640x480, 800x600 and 1024x768 at 60 Hz always exist; the monitor's
  * EDID may add more.
@@ -249,6 +254,7 @@ typedef struct cel_display_info {
 	uint32_t refresh_mhz;	/* nominal, in 1/1000 Hz */
 	bool monitor;		/* it answered over DDC; false: assumed to be there */
 	uint64_t presents;
+	uint32_t buffers;	/* 3, or 2 if memory was short: then without pipelining */
 } cel_display_info;
 
 /*
@@ -259,16 +265,28 @@ int cel_display_open(cel_device *dev, uint32_t width, uint32_t height, cel_forma
 		     cel_display **out);
 /*
  * The target to draw the next frame to. It changes with every present; its
- * contents are those of two frames ago, the depth buffer is the last frame's.
+ * contents are those of some older frame, the depth buffer is the last frame's.
+ * NULL once a flip did not complete: any buffer may be on the screen then.
  */
 cel_target *cel_display_backbuffer(cel_display *display);
 /*
- * Wait for everything submitted, then show the back buffer: at the next vertical
- * blank, or with vsync off right away, in the middle of the picture.
+ * End a frame: everything submitted so far belongs to it. First waits until the
+ * frame before is finished and shows it: at the next vertical blank, or with vsync
+ * off right away, in the middle of the picture. The new one stays queued until the
+ * next call or cel_display_finish().
+ *
+ * After an error the back buffer is the same as before. The exception is -ETIME, or
+ * any other error because a flip did not complete. That is final: there is no back
+ * buffer any more, and all that is left is to close the display.
  */
 int cel_display_present(cel_display *display, bool vsync);
+/* Show the queued frame, for when the next one will take a while or never come. */
+int cel_display_finish(cel_display *display);
 void cel_display_get_info(const cel_display *display, cel_display_info *info);
-/* Bring back what was on the screen before. Frees the display in any case. */
+/*
+ * Bring back what was on the screen before. Does all of it and frees the display in
+ * any case, then returns the first error.
+ */
 int cel_display_close(cel_display *display);
 
 /* ==================================================== register combiners */
@@ -458,7 +476,7 @@ typedef struct cel_sampler {
 	 * hides that: it copies r to q in the texture matrix, and loads a matrix
 	 * that does only this if neither `matrix` nor `texgen` asks for one. Set
 	 * cube_q if the vertices supply (s, t, any, r) themselves, which saves the
-	 * transform.
+	 * transform; a cube map cannot have it together with `matrix` or `texgen`.
 	 */
 	bool cube_q;
 } cel_sampler;
@@ -812,6 +830,11 @@ typedef struct cel_validation {
  */
 bool cel_validate_pushbuf(const cel_device *dev, const uint32_t *words, size_t num_dwords,
 			  cel_validation *out);
+/*
+ * What the last cel_submit() or cel_flush() of cb found, warnings included; it knows
+ * what the flushes before it set. NULL without cel_device_desc.validate.
+ */
+const cel_validation *cel_cmdbuf_validation(const cel_cmdbuf *cb);
 /* Name of a method ("RC_IN_RGB[1]"), written to buf. False if unknown. */
 bool cel_method_name(uint32_t subchannel, uint32_t method, char *buf, size_t size);
 void cel_dump_pushbuf(FILE *out, const uint32_t *words, size_t num_dwords);

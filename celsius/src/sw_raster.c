@@ -1489,6 +1489,7 @@ static const char *decode_surfaces(struct sw_raster *r, const uint32_t *reg,
 	r->y1 = CEL_MIN((int)((vert & 0xffff) + (vert >> 16)), (int)(cv >> 16 & 0xfff) + 1);
 	r->is_565 = format == NV10TCL_RT_FORMAT_COLOR_R5G6B5;
 	r->is_x8 = format == NV10TCL_RT_FORMAT_COLOR_X8R8G8B8;
+	r->stencil_on = reg[NV10TCL_STENCIL_ENABLE / 4] && !r->is_565;	/* Z16 has none */
 	if (!r->is_565 && !r->is_x8 && format != NV10TCL_RT_FORMAT_COLOR_A8R8G8B8)
 		return "render target format is not supported";
 	cpp = r->is_565 ? 2 : 4;
@@ -1593,8 +1594,6 @@ const char *sw_raster_begin(struct sw_raster *r, const uint32_t *reg, const stru
 	r->depth_test = reg[NV10TCL_DEPTH_TEST_ENABLE / 4];
 	r->depth_write = reg[NV10TCL_DEPTH_WRITE_ENABLE / 4];
 	r->depth_func = reg[NV10TCL_DEPTH_FUNC / 4];
-	r->stencil_on = reg[NV10TCL_STENCIL_ENABLE / 4] &&
-			!r->is_565;
 	r->stencil_wmask = reg[NV10TCL_STENCIL_MASK / 4] & 0xff;
 	r->stencil_func = reg[NV10TCL_STENCIL_FUNC_FUNC / 4];
 	r->stencil_ref = reg[NV10TCL_STENCIL_FUNC_REF / 4] & 0xff;

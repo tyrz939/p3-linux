@@ -5,12 +5,12 @@ mode         640x480x32 Z24S8, 120 frames per scene, overlay on
 monitor      640x480 at 59.94 Hz, vsync off, 484 frames shown
 
 scene                           tris   verts  draws passes lights  push KB  AGP KB  heap  cpu ms  measured fps
-1 CELSIUS WATER TEMPLE         54800   50496     73      7      8    168.7   194.4     0    0.86          66.3
-2 DOT3 RELIC CHAMBER           38777   34056     54      6      7    120.5   179.5     0    1.99          39.6
-3 TUALATIN CHROME & GEOMETRY   41804   25046     66      7      8    136.1    12.4     0    0.38          77.9
-4 HYPERION PORTAL FLYTHROUGH   27972   30778    188      8      9    132.5   163.0     0    1.66          52.8
+1 CELSIUS WATER TEMPLE         54800   50496     73      7      8    168.2   194.4     0    0.89          67.7
+2 DOT3 RELIC CHAMBER           38777   34056     54      6      7    119.9   179.5     0    1.53          39.9
+3 TUALATIN CHROME & GEOMETRY   41804   25046     66      7      8    136.1    12.4     0    0.41          79.2
+4 HYPERION PORTAL FLYTHROUGH   27972   30778    188      8      9    121.8   163.0     0    1.25          54.1
 
-P3Mark score: 5731
+P3Mark score: 5833
 
 Counts are for the first frame without the overlay. verts: misses of a simulated
 16-entry vertex cache. AGP: streamed vertices, without the pushbuffer. heap: malloc,

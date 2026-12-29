@@ -112,6 +112,10 @@ static const char *check_desc(const cel_device *dev, const cel_state_desc *d)
 	for (uint32_t i = 0; i < 2; i++)
 		if (d->tex[i] && d->tex[i]->dev != dev)
 			return "texture belongs to another device";
+	for (uint32_t i = 0; i < 2; i++)
+		if (d->tex[i] && d->tex[i]->desc.kind == CEL_TEX_CUBE && d->sampler[i].cube_q &&
+		    (d->sampler[i].matrix || d->sampler[i].texgen))
+			return "cube_q together with a texture matrix or texgen, which set q themselves";
 	if (d->depth && (d->depth & 0xffff) >> 3 != NV_CMP_NEVER >> 3)
 		return "unknown depth function";
 	if (d->alpha_func && d->alpha_func >> 3 != NV_CMP_NEVER >> 3)

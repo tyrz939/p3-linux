@@ -384,9 +384,7 @@ struct vctx {
 
 	uint32_t nops;		/* 3D NOPs since the last draw */
 	uint32_t begin;		/* open BEGIN_END method, 0 = none */
-	/* Last value of every 3D method, and whether the stream set it. */
-	uint32_t reg[0x1000 / 4];
-	uint8_t set[0x1000 / 4];
+	struct cel_regs *regs;	/* last value of every 3D method, if it was set */
 };
 
 static void issue(struct vctx *v, bool warning, cel_issue_code code, const char *fmt, ...)
@@ -418,12 +416,12 @@ static void issue(struct vctx *v, bool warning, cel_issue_code code, const char 
 
 static bool known(const struct vctx *v, uint32_t mthd)
 {
-	return v->set[mthd / 4];
+	return v->regs->set[mthd / 4];
 }
 
 static uint32_t reg(const struct vctx *v, uint32_t mthd)
 {
-	return v->reg[mthd / 4];
+	return v->regs->val[mthd / 4];
 }
 
 static bool reg_on(const struct vctx *v, uint32_t mthd)
@@ -603,18 +601,39 @@ static void check_surface(struct vctx *v, bool zeta)
 /* Cube maps take their third axis from q, so q must not be stuck at 1. */
 static void check_cube(struct vctx *v, uint32_t u, bool arrays)
 {
-	const uint32_t *q_row = &v->reg[(NV10TCL_TX_MATRIX(u) + 48) / 4];
+	const uint32_t *q_row = &v->regs->val[(NV10TCL_TX_MATRIX(u) + 48) / 4];
 	const uint32_t array = NV10TCL_VERTEX_ARRAY_FORMAT(CEL_ATTR_TEX0 + u);
+	uint32_t fields;
 
 	if (!reg_on(v, NV10TCL_TX_ENABLE(u)) || !known(v, NV10TCL_TX_FORMAT(u)) ||
 	    !(reg(v, NV10TCL_TX_FORMAT(u)) & NV10TCL_TX_FORMAT_CUBE_MAP) ||
-	    !known(v, NV10TCL_TX_MATRIX_ENABLE(u)) || !known(v, NV10TCL_TX_MATRIX(u) + 60))
+	    !known(v, NV10TCL_TX_MATRIX_ENABLE(u)))
 		return;
 	if (reg(v, NV10TCL_TX_MATRIX_ENABLE(u))) {
-		if (cel_u2f(q_row[0]) == 0 && cel_u2f(q_row[1]) == 0 && cel_u2f(q_row[2]) == 0)
+		if (known(v, NV10TCL_TX_MATRIX(u) + 60) && cel_u2f(q_row[0]) == 0 &&
+		    cel_u2f(q_row[1]) == 0 && cel_u2f(q_row[2]) == 0)
 			ERR(v, CUBE_Q, "unit %u: cube map, but the matrix makes q constant", u);
-	} else if (arrays && known(v, array) && (reg(v, array) >> 4 & 0xf) < 4) {
-		ERR(v, CUBE_Q, "unit %u: cube map, but its coordinate array has no q", u);
+		return;
+	}
+	if (!arrays || !known(v, array))
+		return;
+	fields = reg(v, array) >> 4 & 0xf;
+	if (fields ? fields < 4 : known(v, u ? NV10TCL_VERTEX_TX1_2F_S : NV10TCL_VERTEX_TX0_2F_S))
+		ERR(v, CUBE_Q, "unit %u: cube map, but its coordinate %s has no q", u,
+		    fields ? "array" : "constant");
+}
+
+/*
+ * One set of registers holds a unit's current coordinates, whichever method they
+ * came through. "2F_S is known" stands for: the last one had no q.
+ */
+static void note_texcoord(struct vctx *v, uint32_t mthd)
+{
+	for (uint32_t u = 0; u < 2; u++) {
+		const uint32_t base = u ? NV10TCL_VERTEX_TX1_2F_S : NV10TCL_VERTEX_TX0_2F_S;
+
+		if (mthd >= base && mthd < base + 0x28)	/* 2F, 2S, 4F, 4S */
+			v->regs->set[base / 4] = mthd < base + 0x10;
 	}
 }
 
@@ -652,7 +671,7 @@ static void check_draw_state(struct vctx *v, bool arrays)
 		check_cube(v, u, arrays);
 	}
 	if (reg_on(v, NV10TCL_VERTEX_WEIGHT_ENABLE) && known(v, NV10TCL_MODELVIEW_MATRIX(1) + 60)) {
-		const uint32_t *row = &v->reg[(NV10TCL_MODELVIEW_MATRIX(1) + 48) / 4];
+		const uint32_t *row = &v->regs->val[(NV10TCL_MODELVIEW_MATRIX(1) + 48) / 4];
 
 		if (cel_u2f(row[0]) != 0 || cel_u2f(row[1]) != 0 || cel_u2f(row[2]) != 0 ||
 		    cel_u2f(row[3]) != 1)
@@ -972,8 +991,9 @@ static void check_method(struct vctx *v, uint32_t subc, uint32_t mthd, uint32_t 
 		return;
 	}
 	if (mthd < 0x1000) {
-		v->reg[mthd / 4] = val;
-		v->set[mthd / 4] = 1;
+		v->regs->val[mthd / 4] = val;
+		v->regs->set[mthd / 4] = 1;
+		note_texcoord(v, mthd);
 	}
 	if (mthd == NV10TCL_NOP)
 		v->nops++;
@@ -983,8 +1003,15 @@ static void check_method(struct vctx *v, uint32_t subc, uint32_t mthd, uint32_t 
 
 bool cel_validate_pushbuf(const cel_device *dev, const uint32_t *dw, size_t n, cel_validation *out)
 {
+	return cel_validate_stream(dev, dw, n, NULL, out);
+}
+
+bool cel_validate_stream(const cel_device *dev, const uint32_t *dw, size_t n,
+			 struct cel_regs *regs, cel_validation *out)
+{
+	struct cel_regs none = { 0 };
 	cel_validation scratch;
-	struct vctx v = { .dev = dev, .out = out ? out : &scratch };
+	struct vctx v = { .dev = dev, .out = out ? out : &scratch, .regs = regs ? regs : &none };
 	size_t i = 0;
 
 	*v.out = (cel_validation){ 0 };

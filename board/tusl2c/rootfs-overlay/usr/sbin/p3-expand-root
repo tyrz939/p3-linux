@@ -4,6 +4,12 @@
 set -eu
 
 ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null || awk '$2 == "/" {print $1; exit}' /proc/mounts)
+ROOT_FSTYPE=$(findmnt -n -o FSTYPE / 2>/dev/null || awk '$2 == "/" {print $3; exit}' /proc/mounts)
+if [ "$ROOT_FSTYPE" != "ext4" ]; then
+  echo "Refusing to expand non-ext4 root filesystem: $ROOT_FSTYPE" >&2
+  exit 1
+fi
+
 case "$ROOT_DEV" in
   /dev/sd[a-z]2|/dev/hd[a-z]2)
     DISK="${ROOT_DEV%2}"
@@ -14,6 +20,30 @@ case "$ROOT_DEV" in
     exit 1
     ;;
 esac
+
+# Verify expected p3-linux DOS MBR signature (0x50335455) and partition layout
+DUMP=$(sfdisk -d "$DISK")
+if ! printf '%s\n' "$DUMP" | grep -qiE '^label:[[:space:]]*dos$'; then
+  echo "Refusing to expand $DISK: partition table is not DOS/MBR." >&2
+  exit 1
+fi
+if ! printf '%s\n' "$DUMP" | grep -qiE 'label-id:[[:space:]]*0x50335455'; then
+  echo "Refusing to expand $DISK: unexpected MBR disk signature (expected 0x50335455)." >&2
+  exit 1
+fi
+if printf '%s\n' "$DUMP" | grep -qE "^${DISK}[3-9][[:space:]]*:"; then
+  echo "Refusing to expand ${ROOT_DEV}: higher-numbered partitions exist on ${DISK}." >&2
+  exit 1
+fi
+
+LABEL=$(blkid -s LABEL -o value "$ROOT_DEV") || {
+  echo "Refusing to expand ${ROOT_DEV}: blkid failed to verify filesystem label." >&2
+  exit 1
+}
+if [ "$LABEL" != "P3ROOT" ]; then
+  echo "Refusing to expand ${ROOT_DEV}: unexpected filesystem label '${LABEL}' (expected P3ROOT)." >&2
+  exit 1
+fi
 
 echo "Expanding ${ROOT_DEV} (partition ${PART}) on ${DISK} to fill disk..."
 echo ", +" | sfdisk -N "$PART" --no-reread --force "$DISK"

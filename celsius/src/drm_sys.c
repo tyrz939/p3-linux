@@ -31,10 +31,10 @@ static int sys_read(int fd, void *buf, size_t size, int timeout_ms)
 	struct pollfd p = { .fd = fd, .events = POLLIN };
 	int ret = poll(&p, 1, timeout_ms);
 
-	if (ret > 0)
+	if (ret > 0 && p.revents & POLLIN)
 		return (int)read(fd, buf, size);
-	if (!ret)
-		errno = ETIME;
+	if (ret >= 0)	/* otherwise POLLERR, POLLHUP or POLLNVAL: the device is gone */
+		errno = ret ? EIO : ETIME;
 	return -1;
 }
 

@@ -10,6 +10,37 @@
 
 #include "internal.h"
 
+/* The ABI is the same for 32 and 64 bits, and for good. */
+#define ABI_SIZE(type, bytes)	_Static_assert(sizeof(struct type) == (bytes), #type)
+#define ABI_FIELD(type, field, at) \
+	_Static_assert(offsetof(struct type, field) == (at), #type "." #field)
+
+ABI_SIZE(drm_nv11_get_param, 16);
+ABI_FIELD(drm_nv11_get_param, param, 0);
+ABI_FIELD(drm_nv11_get_param, value, 8);
+ABI_SIZE(drm_nv11_gem_new, 40);
+ABI_FIELD(drm_nv11_gem_new, size, 0);
+ABI_FIELD(drm_nv11_gem_new, domain, 8);
+ABI_FIELD(drm_nv11_gem_new, flags, 12);
+ABI_FIELD(drm_nv11_gem_new, tile_pitch, 16);
+ABI_FIELD(drm_nv11_gem_new, handle, 20);
+ABI_FIELD(drm_nv11_gem_new, gpu_offset, 24);
+ABI_FIELD(drm_nv11_gem_new, map_offset, 32);
+ABI_SIZE(drm_nv11_channel_new, 32);
+ABI_FIELD(drm_nv11_channel_new, push_handle, 0);
+ABI_FIELD(drm_nv11_channel_new, flags, 4);
+ABI_FIELD(drm_nv11_channel_new, chid, 8);
+ABI_FIELD(drm_nv11_channel_new, userd_size, 12);
+ABI_FIELD(drm_nv11_channel_new, userd_offset, 16);
+ABI_FIELD(drm_nv11_channel_new, push_offset, 24);
+ABI_SIZE(drm_nv11_wait_fence, 24);
+ABI_FIELD(drm_nv11_wait_fence, chid, 0);
+ABI_FIELD(drm_nv11_wait_fence, fence, 4);
+ABI_FIELD(drm_nv11_wait_fence, timeout_ns, 8);
+ABI_FIELD(drm_nv11_wait_fence, reference, 16);
+ABI_SIZE(drm_nv11_channel_free, 8);
+ABI_FIELD(drm_nv11_channel_free, chid, 0);
+
 #define STALL_POLLS	256			/* busy polls before sleeping */
 #define STALL_SLEEP_NS	1000000			/* sleep between later polls */
 #define STALL_LIMIT	5000			/* sleeps without progress: GPU hung */
@@ -22,7 +53,7 @@ struct nv11_device {
 	size_t userd_size;
 	bool have_channel;
 	uint32_t chid;
-	uint32_t last_get, stalls;	/* progress check */
+	uint32_t last_get, stalls;	/* progress check; last_get is inside the ring */
 };
 
 static inline void write_barrier(void)
@@ -58,7 +89,9 @@ static uint32_t nv11_ring_get(struct cel_ring *r)
 	cel_device *dev = r->priv;
 	struct nv11_device *nv = dev->priv;
 
-	return (nv->userd[NV11_USERD_DMA_GET / 4] - r->base) / 4;
+	uint32_t offset = nv->userd[NV11_USERD_DMA_GET / 4] - r->base;
+
+	return offset & 3 ? UINT32_MAX : offset / 4;
 }
 
 static void nv11_ring_kick(struct cel_ring *r, uint32_t put)
@@ -77,7 +110,8 @@ static int nv11_ring_stall(struct cel_ring *r)
 	uint32_t get = r->get(r);
 	int err;
 
-	if (get != nv->last_get) {
+	/* A GPU that runs wild outside the ring moves, too, but gets nowhere. */
+	if (get < r->size && get != nv->last_get) {
 		nv->last_get = get;
 		nv->stalls = 0;
 	}
@@ -86,7 +120,8 @@ static int nv11_ring_stall(struct cel_ring *r)
 		return 0;
 	}
 	if (nv->stalls > STALL_POLLS + STALL_LIMIT)
-		return -EIO;
+		return cel_set_error(dev, -EIO, get < r->size ? "the GPU is stuck" :
+				     "the GPU fetches from outside the pushbuffer");
 	/*
 	 * The fence after the last issued one cannot signal before we are done
 	 * here, so this is a sleep that also notices a dead channel.
@@ -243,7 +278,8 @@ static int nv11_open(cel_device *dev, const cel_device_desc *desc)
 	if (!err)
 		err = get_param(dev, NV11_PARAM_AGP_SIZE, &dev->info.agp_size);
 	if (!err)
-		err = create_channel(dev, desc->push_size ? desc->push_size : 1u << 20);
+		err = create_channel(dev, desc->push_size ?
+				     CEL_MAX(desc->push_size, CEL_MIN_PUSH_SIZE) : 1u << 20);
 	if (err)
 		nv11_close(dev);
 	return err;
@@ -252,9 +288,12 @@ static int nv11_open(cel_device *dev, const cel_device_desc *desc)
 static int nv11_submit(cel_device *dev, const struct cel_stream *s, uint32_t fence)
 {
 	struct nv11_device *nv = dev->priv;
+	int err;
 
 	nv->stalls = 0;
-	return cel_ring_submit(&nv->ring, s->dw, s->n, fence);
+	err = cel_ring_submit(&nv->ring, s->dw, s->n, fence);
+	dev->unfenced |= nv->ring.broken;
+	return err;
 }
 
 static int nv11_wait(cel_device *dev, uint32_t fence, int64_t timeout_ns)

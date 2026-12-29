@@ -6,6 +6,8 @@
 #   make test         ... and run the tests
 #   make CROSS=1      the same for the Pentium III, in build/p3
 #   make CROSS=1 test ... run under qemu-i386 (CPU without SSE2)
+#   make uapi         check that the kernel driver has the same ABI header; part
+#                     of all of the above
 #   make bench-hw    build the hardware microbenchmarks, check their streams
 #   make CROSS=1 audit    check that no SSE2 instruction got in; part of "all"
 #
@@ -47,9 +49,17 @@ LIB	:= $(OUT)/libcelsius.a
 BIN	:= $(OUT)/test_celsius
 BENCH	:= $(OUT)/bench_hw
 
-GOALS	:= all lib test bench bench-hw audit
+# The driver's copy of the ABI header. Not there in the container, so the outer
+# make has compared them already.
+UAPI	:= include/celsius/nv11_uapi.h
+UAPI_KO	:= $(wildcard ../drivers/nv11drm/nv11drm_uapi.h)
+
+GOALS	:= all lib test bench bench-hw audit uapi
 .PHONY: $(GOALS) clean
 .DEFAULT_GOAL := all
+
+uapi:
+	$(if $(UAPI_KO),cmp $(UAPI) $(UAPI_KO))
 
 ifeq ($(CROSS)$(wildcard $(PREFIX)gcc),1)
 # ------------------------------------------------ outside the container
@@ -60,7 +70,7 @@ USERID	= $(if $(findstring rootless,$(shell docker info -f '{{.SecurityOptions}}
 DOCKER	= docker run --rm $(USERID) -v "$(ROOT):/work/celsius" \
 	  -v "$(ROOT)/../output:/work/output:ro" -w /work/celsius $(IMAGE)
 
-all lib audit:
+all lib audit: uapi
 	$(DOCKER) make CROSS=1 $@
 test bench: all
 	$(RUN) $(BIN) $(if $(filter bench,$@),--bench)
@@ -69,7 +79,7 @@ bench-hw: all
 else
 # ---------------------------------------------------------- real build
 all: lib $(BIN) $(BENCH) $(if $(CROSS),audit)
-lib: $(LIB)
+lib: uapi $(LIB)
 
 $(LIB): $(OBJ)
 	rm -f $@

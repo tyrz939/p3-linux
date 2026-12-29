@@ -8,7 +8,9 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/spinlock.h>
+#include <linux/srcu.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_gem.h>
@@ -55,6 +57,7 @@ struct nv11_tile {
 };
 
 #define NV11_CHAN_OBJECTS	10
+#define NV11_CHAN_HANDLES	(NV11_CHAN_OBJECTS + 3)	/* plus three DMA objects */
 #define NV11_NOTIFY_SIZE	64
 
 /*
@@ -79,6 +82,45 @@ struct nv11_channel {
 	struct nv11_bo *userd;
 	struct nv11_inst obj[NV11_CHAN_OBJECTS];
 	unsigned int nr_obj;
+	u16 ht_slot[NV11_CHAN_HANDLES];	/* RAMHT entries to clear at the end */
+	unsigned int nr_ht;
+};
+
+/*
+ * What the hard interrupt handler saw. It only acknowledges and takes notes:
+ * the line is shared with the sound card, and one message to a serial console
+ * takes longer than an audio period. nv11_fault_work() does the talking.
+ */
+enum nv11_fault_kind {
+	NV11_FAULT_GR,			/* intr, nsource, nstatus, addr, data, class */
+	NV11_FAULT_GR_CHANNEL,		/* chid */
+	NV11_FAULT_CACHE,		/* chid, method, data */
+	NV11_FAULT_PUSHER,		/* chid, get, put, state, push */
+	NV11_FAULT_FIFO,		/* intr */
+	NV11_FAULT_BUS,
+	NV11_FAULT_STUCK,		/* PMC source that ignores the acknowledge, and the mask? */
+};
+
+struct nv11_fault {
+	enum nv11_fault_kind kind;
+	u32 arg[6];
+};
+
+#define NV11_FAULTS		8
+
+/* How long one PMC source has been up without a break, in interrupts. */
+struct nv11_irq_watch {
+	unsigned int count;
+	unsigned long since;		/* jiffies at the first of them */
+};
+
+/* What the watchdog saw last; any difference is progress. */
+struct nv11_progress {
+	u32 get;
+	u32 ref;
+	u32 cache_get;
+	u32 cache_put;
+	u32 gr_status;
 };
 
 struct nv11_device {
@@ -126,15 +168,47 @@ struct nv11_device {
 
 	struct mutex lock;		/* channel lifetime, halted, inst_heap */
 	spinlock_t hw_lock;		/* PFIFO/PGRAPH sequences versus the IRQ */
-	bool halted;			/* set once; the GPU is quiet for good */
+
+	/*
+	 * The way out goes dying, halted, quiet; each is set once. Whoever uses
+	 * the hardware for a client outside of nv->lock does it between
+	 * nv11_hw_enter() and nv11_hw_exit(). nv11_quiesce() sets dying, which
+	 * keeps new users out, and waits for those inside before it goes quiet.
+	 */
+	struct srcu_struct hw_srcu;
+	bool dying;
+	bool halted;			/* PFIFO and PGRAPH are off for good */
+	bool quiet;			/* so is everything else; registers may be gone */
+	bool irq_off;			/* PMC interrupts are masked, by whoever set this */
 	struct nv11_channel chan;
 	wait_queue_head_t fence_wq;
 
+	struct delayed_work watchdog;	/* runs while there is a live channel */
+	struct {			/* under lock */
+		u32 gen;
+		bool idle;
+		ktime_t since;		/* of the last progress */
+		struct nv11_progress seen;
+	} wd;
+
+	/* Interrupt handler to nv11_fault_work(), under hw_lock. */
+	struct work_struct fault_work;
+	struct nv11_fault fault[NV11_FAULTS];
+	unsigned int nr_faults;
+	unsigned int faults_lost;
+	bool gr_load;			/* PGRAPH waits for its context */
+	struct nv11_irq_watch irq_watch[32];	/* by PMC_INTR_0 bit */
+	u32 irq_suspect;		/* sources with a count in irq_watch */
+	u32 irq_masked;			/* sources switched off where they come from */
+
 	struct nv11_disp *disp;		/* NULL: render only */
+	bool vgacon;			/* the consoles were on vgacon before us */
 
 	atomic_t gr_errors;
 	atomic_t fifo_errors;
 	atomic_t resets;
+	atomic_t hangs;
+	atomic_t gr_loads;		/* context switches PGRAPH asked for */
 	struct dentry *debugfs;
 };
 #define to_nv11(d) container_of(d, struct nv11_device, drm)
@@ -179,6 +253,25 @@ static inline void nv_wi32(struct nv11_device *nv, u32 inst, u32 val)
 	nv_wr32(nv, NV_PRAMIN + inst, val);
 }
 
+/*
+ * May a client's request still touch the card? If so, it stays usable until
+ * nv11_hw_exit(). Nests, and may be held across sleeps, but only bounded ones:
+ * shutdown waits for it. Never wait for it with a lock held that a user takes.
+ */
+static inline bool nv11_hw_enter(struct nv11_device *nv, int *idx)
+{
+	*idx = srcu_read_lock(&nv->hw_srcu);
+	if (likely(!READ_ONCE(nv->dying)))
+		return true;
+	srcu_read_unlock(&nv->hw_srcu, *idx);
+	return false;
+}
+
+static inline void nv11_hw_exit(struct nv11_device *nv, int idx)
+{
+	srcu_read_unlock(&nv->hw_srcu, idx);
+}
+
 /* Busy-poll @cond for up to @us microseconds; true once it holds. */
 #define nv_poll(us, cond)						\
 ({									\
@@ -190,15 +283,20 @@ static inline void nv_wi32(struct nv11_device *nv, u32 inst, u32 val)
 	__ok;								\
 })
 
-/* Upper bound for any idle wait done with interrupts off. */
-#define NV11_ATOMIC_IDLE_US	100000
+/*
+ * Upper bound for any single wait done with interrupts off, a RAMHT lookup or
+ * an engine that was seen idle before. Whatever needs longer is a job for
+ * process context, which has NV11_IDLE_US per step.
+ */
+#define NV11_ATOMIC_IDLE_US	100
+#define NV11_IDLE_US		2000
 
 /* --------------------------------------------------------- nv11drm_pramin.c */
 int nv11_pramin_init(struct nv11_device *nv);
 int nv11_inst_new(struct nv11_device *nv, u32 size, u32 align, struct nv11_inst *inst);
 void nv11_inst_del(struct nv11_inst *inst);
 int nv11_ramht_insert(struct nv11_device *nv, u32 chid, u32 handle, u32 engine, u32 inst);
-void nv11_ramht_remove_channel(struct nv11_device *nv, u32 chid);
+void nv11_ramht_remove(struct nv11_device *nv, u32 slot);
 u32 nv11_dma_inst(struct nv11_device *nv, u32 domain);
 
 /* ----------------------------------------------------------- nv11drm_gart.c */
@@ -218,12 +316,16 @@ struct nv11_bo *nv11_userd_new(struct nv11_device *nv, u32 chid);
 /* ----------------------------------------------------------- nv11drm_fifo.c */
 void nv11_fifo_init(struct nv11_device *nv);
 void nv11_fifo_intr(struct nv11_device *nv);
-void nv11_fifo_pause(struct nv11_device *nv);
+void nv11_fifo_report(struct nv11_device *nv, const struct nv11_fault *f);
+bool nv11_fifo_pause(struct nv11_device *nv);
 void nv11_fifo_resume(struct nv11_device *nv);
 void nv11_fifo_halt(struct nv11_device *nv);
 void nv11_channel_get_put(struct nv11_device *nv, u32 *get, u32 *put);
 u32 nv11_channel_reference(struct nv11_device *nv);
-bool nv11_gpu_sync(struct nv11_device *nv);
+bool nv11_gpu_quiet(struct nv11_device *nv);
+bool nv11_channel_freeze(struct nv11_device *nv, unsigned int ms);
+void nv11_channel_kill(struct nv11_device *nv, const char *why);
+void nv11_watchdog(struct work_struct *work);
 void nv11_channel_release(struct nv11_device *nv, struct drm_file *file);
 int nv11_channel_new_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int nv11_channel_free_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
@@ -232,8 +334,10 @@ int nv11_wait_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 /* ------------------------------------------------------------- nv11drm_gr.c */
 void nv11_gr_init(struct nv11_device *nv);
 bool nv11_gr_idle(struct nv11_device *nv, unsigned int us);
+bool nv11_gr_load_context(struct nv11_device *nv, u32 chid);
 void nv11_gr_unload_context(struct nv11_device *nv);
 void nv11_gr_intr(struct nv11_device *nv);
+void nv11_gr_report(struct nv11_device *nv, const struct nv11_fault *f);
 void nv11_tile_prog(struct nv11_device *nv, int i);
 
 /* ----------------------------------------------------------- nv11drm_disp.c */
@@ -242,8 +346,14 @@ void nv11_disp_probe(struct nv11_device *nv);
 void nv11_disp_fini(struct nv11_device *nv);
 void nv11_disp_vblank(struct nv11_device *nv);
 void nv11_disp_show(struct nv11_device *nv, struct seq_file *m);
+void nv11_console_probe(struct nv11_device *nv);
+void nv11_console_restore(struct nv11_device *nv);
 
 /* ------------------------------------------------------------ nv11drm_drv.c */
 void nv11_engine_reset(struct nv11_device *nv);
+void nv11_irq_hold(struct nv11_device *nv);
+void nv11_irq_release(struct nv11_device *nv);
+void nv11_fault(struct nv11_device *nv, enum nv11_fault_kind kind, const u32 *arg,
+		unsigned int nr);
 
 #endif /* NV11DRM_DRV_H */

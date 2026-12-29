@@ -47,6 +47,11 @@ struct rt_regs {
 	bool has_zeta;
 };
 
+struct check {
+	struct cel_regs regs;		/* set by the streams since the last submit */
+	cel_validation last;
+};
+
 struct cel_cmdbuf {
 	cel_device *dev;
 	struct cel_stream s;
@@ -90,6 +95,7 @@ struct cel_cmdbuf {
 	float constant[CEL_NUM_ATTRS][4];
 	bool imm_active;
 	cel_prim imm_prim;
+	struct check *check;		/* with desc.validate, else NULL */
 	uint32_t imm_count;
 };
 
@@ -119,7 +125,9 @@ static void reset_state(cel_cmdbuf *cb)
 	struct cel_stream s = cb->s;
 	cel_device *dev = cb->dev;
 
-	*cb = (cel_cmdbuf){ .dev = dev, .s = s, .power = cb->power };
+	*cb = (cel_cmdbuf){ .dev = dev, .s = s, .power = cb->power, .check = cb->check };
+	if (cb->check)
+		cb->check->regs = (struct cel_regs){ 0 };
 	cb->s.n = 0;
 	cb->s.num_reloc = 0;
 	cb->s.err = 0;
@@ -144,9 +152,11 @@ int cel_cmdbuf_create(cel_device *dev, cel_cmdbuf **out)
 	if (!cb)
 		return -ENOMEM;
 	cb->dev = dev;
+	if (dev->desc.validate)
+		cb->check = calloc(1, sizeof(*cb->check));
 	reset_state(cb);
-	if (!cel_stream_reserve(&cb->s, 16384)) {
-		free(cb);
+	if ((dev->desc.validate && !cb->check) || !cel_stream_reserve(&cb->s, 16384)) {
+		cel_cmdbuf_destroy(cb);
 		return -ENOMEM;
 	}
 	*out = cb;
@@ -158,6 +168,7 @@ void cel_cmdbuf_destroy(cel_cmdbuf *cb)
 	if (!cb)
 		return;
 	cel_stream_free(&cb->s);
+	free(cb->check);
 	free(cb);
 }
 
@@ -169,6 +180,11 @@ void cel_cmdbuf_reset(cel_cmdbuf *cb)
 int cel_cmdbuf_error(const cel_cmdbuf *cb)
 {
 	return cb->s.err;
+}
+
+const cel_validation *cel_cmdbuf_validation(const cel_cmdbuf *cb)
+{
+	return cb->check ? &cb->check->last : NULL;
 }
 
 const uint32_t *cel_cmdbuf_words(const cel_cmdbuf *cb, size_t *num_dwords)
@@ -219,14 +235,14 @@ static int send(cel_cmdbuf *cb, uint32_t *fence)
 	if (cb->imm_active)
 		fail(cb, -EINVAL, "submit or flush inside cel_imm_begin/end");
 	if (!cb->s.err && dev->desc.validate) {
-		cel_validation v;
+		const cel_validation *v = &cb->check->last;
 
-		if (!cel_validate_pushbuf(dev, cb->s.dw, cb->s.n, &v)) {
-			for (uint32_t i = 0; i < v.num_issues; i++) {
-				if (v.issue[i].warning)
+		if (!cel_validate_stream(dev, cb->s.dw, cb->s.n, &cb->check->regs, &cb->check->last)) {
+			for (uint32_t i = 0; i < v->num_issues; i++) {
+				if (v->issue[i].warning)
 					continue;
-				cel_set_error(dev, -EINVAL, "dword %u: %s", v.issue[i].dword,
-					      v.issue[i].text);
+				cel_set_error(dev, -EINVAL, "dword %u: %s", v->issue[i].dword,
+					      v->issue[i].text);
 				break;
 			}
 			cb->s.err = -EINVAL;
@@ -379,8 +395,26 @@ void cel_emit_init(struct cel_stream *s)
 
 /* ----------------------------------------------------------- set state */
 
+/* Handles and offsets of one device mean something else on another. */
+static bool owned(cel_cmdbuf *cb, const cel_device *dev)
+{
+	return dev == cb->dev || fail(cb, -EINVAL, "object belongs to another device");
+}
+
+/* For what goes into the stream right away and is illegal between vertices. */
+static bool outside_imm(cel_cmdbuf *cb)
+{
+	return !cb->imm_active || fail(cb, -EINVAL, "state change inside cel_imm_begin/end");
+}
+
 void cel_set_target(cel_cmdbuf *cb, cel_target *target)
 {
+	if (!target) {	/* from cel_display_backbuffer() */
+		fail(cb, -EINVAL, "no render target");
+		return;
+	}
+	if (!owned(cb, target->dev))
+		return;
 	cb->target = target;
 	cb->dirty |= DIRTY_TARGET;
 	cel_viewport(cb, 0, 0, (int)target->desc.width, (int)target->desc.height, 0, 1);
@@ -411,7 +445,7 @@ void cel_bind(cel_cmdbuf *cb, const cel_state *state)
 	struct cel_stream *s = &cb->s;
 	uint32_t base = (uint32_t)s->n;
 
-	if (!cel_stream_reserve(s, state->s.n))
+	if (!owned(cb, state->dev) || !outside_imm(cb) || !cel_stream_reserve(s, state->s.n))
 		return;
 	memcpy(&s->dw[base], state->s.dw, state->s.n * sizeof(*s->dw));
 	s->n += state->s.n;
@@ -434,7 +468,7 @@ void cel_set_stencil(cel_cmdbuf *cb, const cel_stencil *st)
 {
 	struct cel_stream *s = &cb->s;
 
-	if (!cel_stream_reserve(s, 10))
+	if (!outside_imm(cb) || !cel_stream_reserve(s, 10))
 		return;
 	cs_set(s, SUBCH_3D, NV10TCL_STENCIL_ENABLE, st->enable);
 	cb->state.uses_stencil = st->enable;
@@ -454,7 +488,7 @@ void cel_set_cull(cel_cmdbuf *cb, cel_cull_mode cull)
 {
 	struct cel_stream *s = &cb->s;
 
-	if (!cel_stream_reserve(s, 4))
+	if (!outside_imm(cb) || !cel_stream_reserve(s, 4))
 		return;
 	cs_set(s, SUBCH_3D, NV10TCL_CULL_FACE_ENABLE, cull != CEL_CULL_NONE);
 	cs_set(s, SUBCH_3D, NV10TCL_CULL_FACE,
@@ -465,7 +499,7 @@ void cel_set_combiner_colors(cel_cmdbuf *cb, uint32_t color0, uint32_t color1)
 {
 	struct cel_stream *s = &cb->s;
 
-	if (!cel_stream_reserve(s, 3))
+	if (!outside_imm(cb) || !cel_stream_reserve(s, 3))
 		return;
 	cs_mthd(s, SUBCH_3D, NV10TCL_RC_COLOR0, 2);
 	cs_out(s, color0);
@@ -540,6 +574,8 @@ void cel_vbuf(cel_cmdbuf *cb, cel_attr attr, cel_buffer *buf, uint32_t offset,
 		fail(cb, -EINVAL, "vertex stride must be below 256 and everything 4-byte aligned");
 		return;
 	}
+	if (buf && !owned(cb, buf->dev))
+		return;
 	cb->array[attr] = (struct array){ buf, offset, stride, format };
 	cb->dirty |= DIRTY_ARRAYS;
 }
@@ -564,12 +600,17 @@ void cel_vertex_constant(cel_cmdbuf *cb, cel_attr attr, float x, float y, float 
 
 /* ---------------------------------------------------------- flush state */
 
+/* Any int will do for the arguments. Nothing in common: all zero. */
 static struct rect intersect(struct rect a, struct rect b)
 {
-	int x0 = CEL_MAX(a.x, b.x), y0 = CEL_MAX(a.y, b.y);
-	int x1 = CEL_MIN(a.x + a.w, b.x + b.w), y1 = CEL_MIN(a.y + a.h, b.y + b.h);
+	int64_t x0 = CEL_MAX(a.x, b.x), y0 = CEL_MAX(a.y, b.y);
+	int64_t x1 = CEL_MIN((int64_t)a.x + a.w, (int64_t)b.x + b.w);
+	int64_t y1 = CEL_MIN((int64_t)a.y + a.h, (int64_t)b.y + b.h);
 
-	return (struct rect){ x0, y0, CEL_MAX(x1 - x0, 0), CEL_MAX(y1 - y0, 0) };
+	if (x1 <= x0 || y1 <= y0)
+		return (struct rect){ 0 };
+	return (struct rect){ (int)x0, (int)y0, (int)CEL_MIN(x1 - x0, INT32_MAX),
+			      (int)CEL_MIN(y1 - y0, INT32_MAX) };
 }
 
 static struct rect target_rect(const cel_target *t)
@@ -653,8 +694,6 @@ static void emit_scissor(cel_cmdbuf *cb)
 	struct cel_stream *s = &cb->s;
 	struct rect r = intersect(intersect(cb->scissor, cb->viewport), target_rect(cb->target));
 
-	if (!r.w || !r.h)
-		r = (struct rect){ 0 };
 	cs_mthd(s, SUBCH_3D, NV10TCL_RT_HORIZ, 2);
 	cs_out(s, (uint32_t)r.w << 16 | (uint32_t)r.x);
 	cs_out(s, (uint32_t)r.h << 16 | (uint32_t)r.y);
@@ -782,7 +821,8 @@ static void emit_light_geometry(cel_cmdbuf *cb, uint32_t i)
 
 	if (l->type == CEL_LIGHT_SPOT) {
 		/* c * cos(angle) + (1 - c) runs from 1 on the axis to 0 at the edge. */
-		float c = 1 / (1 - cosf(l->spot_cutoff));
+		/* Below 1.4 mrad cosf() cannot tell the angle from 0. */
+		float c = 1 / CEL_MAX(1 - cosf(l->spot_cutoff), 1e-6f);
 		float k[3];
 
 		power_curve(l->spot_exponent, k);
@@ -1226,8 +1266,10 @@ static bool begin_2d(cel_cmdbuf *cb)
 
 static bool inside(const cel_target *t, int x, int y, int w, int h)
 {
-	return x >= 0 && y >= 0 && w >= 0 && h >= 0 && x + w <= (int)t->desc.width &&
-	       y + h <= (int)t->desc.height;
+	const int tw = (int)t->desc.width, th = (int)t->desc.height;
+
+	return x >= 0 && y >= 0 && w >= 0 && h >= 0 && w <= tw && h <= th && x <= tw - w &&
+	       y <= th - h;
 }
 
 static void emit_surf2d(struct cel_stream *s, cel_buffer *dst, uint32_t dst_pitch,
@@ -1311,7 +1353,7 @@ void cel_fill_rect(cel_cmdbuf *cb, cel_target *t, int x, int y, int w, int h, ui
 {
 	uint32_t cpp = cel_format_cpp(t->desc.color);
 
-	if (!begin_2d(cb))
+	if (!owned(cb, t->dev) || !begin_2d(cb))
 		return;
 	if (!inside(t, x, y, w, h)) {
 		fail(cb, -EINVAL, "fill rectangle leaves the target");
@@ -1328,7 +1370,7 @@ void cel_blit(cel_cmdbuf *cb, cel_target *dst, int dx, int dy, cel_target *src, 
 	uint32_t cpp = cel_format_cpp(dst->desc.color);
 	struct cel_stream *s = &cb->s;
 
-	if (!begin_2d(cb))
+	if (!owned(cb, dst->dev) || !owned(cb, src->dev) || !begin_2d(cb))
 		return;
 	if (cpp != cel_format_cpp(src->desc.color)) {
 		fail(cb, -EINVAL, "blit between different pixel sizes");
@@ -1376,7 +1418,7 @@ void cel_copy(cel_cmdbuf *cb, cel_buffer *dst, uint32_t dst_offset, uint32_t dst
 	      cel_buffer *src, uint32_t src_offset, uint32_t src_pitch, uint32_t line_bytes,
 	      uint32_t lines)
 {
-	if (!line_bytes || !lines)
+	if (!owned(cb, dst->dev) || !owned(cb, src->dev) || !line_bytes || !lines)
 		return;
 	if (dst_offset + (uint64_t)dst_pitch * (lines - 1) + line_bytes > dst->size ||
 	    src_offset + (uint64_t)src_pitch * (lines - 1) + line_bytes > src->size) {

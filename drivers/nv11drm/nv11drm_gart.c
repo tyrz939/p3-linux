@@ -13,7 +13,6 @@
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 
-#include <drm/drm_drv.h>
 #include <drm/drm_managed.h>
 
 #include "nv11drm_drv.h"
@@ -258,10 +257,10 @@ int nv11_gart_bind(struct nv11_device *nv, struct nv11_bo *bo)
 	return nv->gart.bridge ? nv11_agp_bind(nv, bo) : nv11_pcigart_bind(nv, bo);
 }
 
-/* The caller guarantees that the GPU no longer uses the buffer. */
+/* The GPU no longer uses the buffer. The caller holds nv->lock and made sure. */
 void nv11_gart_unbind(struct nv11_device *nv, struct nv11_bo *bo)
 {
-	int idx;
+	lockdep_assert_held(&nv->lock);
 
 	if (nv->gart.bridge) {
 		nv11_agp_unbind(bo);
@@ -269,10 +268,9 @@ void nv11_gart_unbind(struct nv11_device *nv, struct nv11_bo *bo)
 	}
 	if (!bo->pages)
 		return;
-	/* PRAMIN is gone once the device is unplugged, and so is the GPU. */
-	if (drm_dev_enter(&nv->drm, &idx)) {
+	/* The table is in PRAMIN, which outlasts bus mastering but not .remove.
+	 * quiet changes under nv->lock after the one and before the other. */
+	if (!nv->quiet)
 		nv11_pcigart_set(nv, bo, false);
-		drm_dev_exit(idx);
-	}
 	nv11_pcigart_free_pages(nv, bo);
 }

@@ -1,61 +1,103 @@
 # p3-linux
 
-Ultra-lean, Buildroot-based Linux engineered specifically for:
-- **CPU:** Intel Pentium III / Celeron Tualatin 1.4 GHz (`-march=pentium3`, MMX + SSE1, strictly **no SSE2**)
-- **Motherboard:** ASUS TUSL2-C (Intel 815EP B-step + ICH2, 512 MB SDRAM max, Legacy BIOS)
-- **Storage:** SSD on IDE-to-SATA adapter (`ata_piix`)
-- **Network:** Realtek RTL8169 PCI Gigabit Ethernet (`r8169` + `rtl_nic` firmware, `8139too`/`8139cp` fallback)
-- **GPU:** NVIDIA GeForce2 MX (NV11) — clean VGA/VESA console by default with `nouveau` and `rivafb` modular and blacklisted via real `kmod` for safe headless bring-up and custom GF2 driver development
+Ultra-lean, console-grade Buildroot Linux 6.12 LTS distribution, **from-scratch NVIDIA GeForce2 MX (NV11) Linux DRM/KMS driver (`nv11drm.ko`)**, **zero-syscall custom 3D API (`libcelsius`)**, **3DMark2001-inspired demoscene benchmark (`p3mark`)**, and bare-metal hardware characterization suite built specifically for a real 2001 Pentium III-S retro rig.
+
+![P3Mark 2001 real GeForce2 MX 400 hardware renders](demos/p3mark/renders-hw/p3mark_showcase_2x2.png)
+
+## Verified Target Hardware
+
+| Subsystem | Verified Silicon & Measured Configuration |
+|---|---|
+| **CPU** | Intel Pentium III-S 1400 MHz Tualatin (`family 6 model 11 stepping 4`, **512 KB full-speed 8-way L2** with DPL hardware prefetcher), running at **1470.2 MHz** (`10.5 × 140 MHz` FSB, `-march=pentium3`, MMX + SSE1, strictly **0 SSE2**) |
+| **Motherboard** | ASUS TUSL2-C (Intel 82815EP B-step + ICH2, Legacy BIOS, `iTCO_wdt` watchdog) |
+| **RAM** | **512 MiB PC140 SDRAM** at tight **`CL2-2-2`** timings (`DRAMT 0x53 = 0x2f`; **1,053.6 MiB/s** / 98.6% FSB peak sustained reads) |
+| **GPU** | LeadTek NVIDIA GeForce2 MX 400 (`10de:0110` rev `b2`, NV11 Celsius `0x0096`, **64 MiB 128-bit SDR @ 2.27 GB/s**, **70 MHz AGP 4×** 64 MiB aperture, MTRR write-combining) |
+| **Audio** | Creative Sound Blaster Audigy 1 ES `[SB0160]` (`1102:0004` rev `03`, `snd-emu10k1` with 32 hardware-mixed PCM substreams & 1,024-instruction FX8010 DSP) |
+| **Storage** | Samsung SSD 860 EVO 250 GB on ICH2 IDE-to-SATA (`ata_piix`, **`UDMA/100`**, **84.8 MiB/s** at 1.4% CPU, 5,499 random 4K read IOPS) |
+| **Network** | Realtek RTL8169 PCI Gigabit (`r8169`, **594 Mbps TX / 566 Mbps RX** on 35 MHz PCI) |
+| **Footprint** | ~14 MiB RAM used at idle (~477 MiB available), `tsc` clocksource (**91 ns** `clock_gettime`), **10.1 µs p99** `SCHED_FIFO` timer jitter |
+
+---
+
+## Real-Hardware GeForce2 MX 400 Benchmark (`p3mark --present`)
+
+Measured live on the physical NV11 GeForce2 MX 400 over `nv11drm.ko` KMS scanout (`pgraph 0 pfifo 0 resets 0`, **0.38–1.51 ms/frame** P3-S CPU time, **0** per-frame heap allocations):
+
+| Mode | S1 Water Temple | S2 DOT3 + Shadows | S3 Chrome | S4 Portal | **P3Mark Score** |
+|---|---:|---:|---:|---:|---:|
+| **640×480×32** (vsync off) | **67.7 FPS** | **40.3 FPS** | **79.0 FPS** | **53.6 FPS** | **5830** |
+| **640×480×32 `--vsync`** (pipelined) | **60.0 FPS** | **40.2 FPS** | **60.0 FPS** | **53.6 FPS** | **5278** |
+| **800×600×32** (vsync off) | **51.4 FPS** | **27.0 FPS** | **63.8 FPS** | **37.6 FPS** | **4271** |
+| **1024×768×32** (vsync off) | **35.8 FPS** | **16.8 FPS** | **46.3 FPS** | **24.4 FPS** | **2869** |
+| **640×480×16** *(no stencil)* | **81.3 FPS** | **67.3 FPS** | **91.2 FPS** | **69.9 FPS** | **7683** |
+
+## Repository Structure & Documentation
+
+- [`drivers/nv11drm/`](drivers/nv11drm/) — From-scratch Linux 6.12 DRM/KMS driver (`nv11drm.ko`, Dual MIT/GPL-2.0): dual-pool `VRAM_LOW`/`VRAM_HIGH` allocator, 8 hardware tile regions, AGP 4× + 128 MiB PCI GART fallback, zero-syscall USERD doorbell submission, GPU progress watchdog, and native VGA CRT KMS scanout with I2C DDC EDID and VGA text-console restoration.
+- [`celsius/`](celsius/) — Zero-syscall `libcelsius` NV11 `0x0096` graphics library (MIT): exact Celsius method encoder, Register Combiners, baked state objects, pipelined triple-buffered KMS presentation, `nv11drm`/`nouveau`/software reference backends, and 15,600+ unit tests.
+- [`demos/p3mark/`](demos/p3mark/) — 4-scene 3DMark2001-style benchmark & showcase (procedural DXT1/DXT5 encoder, `w=7` vertex-cache strips, Register Combiner DOT3 diffuse+gloss, stencil shadow volumes, cube-map chrome, projective light cookies).
+- [`tools/p3sysbench/`](tools/p3sysbench/) — Bare-metal CPU, cache/dTLB, Tualatin DPL prefetcher, SSE1/MMX/denormal FTZ, AGP/VRAM WC, ICH2 IDE-SATA, Gigabit PCI, and `SCHED_FIFO` timer microbenchmark suite.
+- **Measured Hardware References:**
+  - [docs/hw-benchmarks-nv11.md](docs/hw-benchmarks-nv11.md) — Real GeForce2 MX 400 silicon measurements (6.9× VRAM bank-split cliff, DXT1 fillrate, cube-map `(s,t,q)` quirk, 16-entry vertex FIFO, M2MF DMA).
+  - [docs/hw-benchmarks-system.md](docs/hw-benchmarks-system.md) — Real Pentium III-S / Intel 815EP / PC140 CL2-2-2 / ICH2 / RTL8169 system characterization (35.4× SSE1 FTZ denormal win, 256 KB dTLB cliff, `movntq`/`movntps` vs L2, 32B cache-line splits).
+  - [docs/kms-nv11.md](docs/kms-nv11.md) — NV11 KMS scanout bring-up, VBLANK flips, and VGA text-console save/restore notes.
+
+---
 
 ## Disk Layout & Boot Safety
 
-The ASUS TUSL2-C BIOS (2001) does **not** natively support USB-HDD/USB-ZIP boot (only Floppy, IDE HDD, ATAPI CD-ROM, and LAN). `make build` produces both:
-1. `output/images/p3-linux.img` — Bootable MBR raw disk image ready to flash directly onto the SSD from this PC:
-   - **Partition 1 (`PARTUUID=50335455-01`, `P3BOOT`):** 128 MB `ext2` `/boot`, mounted **read-only** by default. Sits at 1 MiB–129 MiB so BIOS never hits 128 GiB LBA28 limits even after expanding root, and avoids ext4 journal corruption across hard resets during GPU driver crashes.
-   - **Partition 2 (`PARTUUID=50335455-02`, `P3ROOT`):** `ext4` (4 KB blocks, `noatime`) root filesystem. Expandable online with `p3-expand-root`.
-2. `output/images/p3-linux.iso` — Bootable BIOS live CD-R ISO (boots directly into RAM for non-destructive hardware probing before touching the SSD).
+The ASUS TUSL2-C BIOS (2001) does **not** natively boot USB-HDD. `make build` produces both:
+1. `output/images/p3-linux.img` — Bootable MBR raw disk image ready to flash directly onto the SSD:
+   - **Partition 1 (`PARTUUID=50335455-01`, `P3BOOT`):** 128 MiB `ext2` `/boot`, mounted **read-only** by default (stays below 128 GiB LBA28 limits and avoids journal corruption across hard resets).
+   - **Partition 2 (`PARTUUID=50335455-02`, `P3ROOT`):** `ext4` (4 KiB blocks, `noatime`) root filesystem, expandable online with `p3-expand-root`.
+2. `output/images/p3-linux.iso` — Bootable BIOS live CD-R ISO booting into RAM for non-destructive hardware probing.
 
-## Quickstart
+## Build, Verify & Flash
 
 ```bash
-# 1. Build the reproducible Buildroot + QEMU Docker container (once)
+# 1. Build the pinned Debian Bookworm Buildroot + QEMU Docker builder (once)
 make docker-build
 
-# 2. Build toolchain, P3 Linux 6.12 LTS kernel, musl rootfs, SSD image & ISO
+# 2. Build P3 cross-toolchain, Linux 6.12 LTS kernel, and musl rootfs
 make build
 
-# 3. Run full automated verification (static objdump SSE2 scan, SSD image, kexec, netconsole, blacklist, module, live ISO)
-make test
+# 3. Cross-compile nv11drm.ko, libcelsius (P3), and p3mark-p3, then repack images with them
+make stack
+make build
 
-# 4. Flash to the SSD connected to this machine (USB adapter; add --allow-internal for internal SATA)
+# 4. Run full automated suite (strict SSE2 objdump audit, SSD image, kexec, blacklist, live ISO)
+make test
+make -C celsius test && make -C celsius CROSS=1 test
+make -C demos/p3mark test
+
+# 5. Safely flash & read-back verify to SSD (USB adapter; pass FLASH_ARGS=--allow-internal for internal SATA)
 make flash-ssd DEV=/dev/sdX
 ```
 
-## First Boot on Real ASUS TUSL2-C Hardware
+> **SSH credentials & dev vs. distributable images:** By default, `post-build.sh` leaves `/etc/ssh/ssh_host_*` absent so each installation generates unique SSH host keys on first boot (set `P3_DEV_HOST_KEY=1` only for local dev/QEMU convenience). `make build` bakes `SSH_PUBKEY` (default `~/.ssh/id_ed25519.pub`) into `/root/.ssh/authorized_keys` if present and removes any stale key file when absent. Root SSH requires key auth (`PermitRootLogin prohibit-password`); local console login uses the dev password `p3` (intended for an isolated LAN / retro workbench — change or lock before exposing on untrusted networks).
 
-1. In BIOS, set **Halt On** to ignore keyboard errors if running headless.
-2. Check `dmesg` for IDE UDMA mode: an IDE-to-SATA adapter plugged straight into the header can sometimes be detected as a 40-wire cable (UDMA/33); if cabling is solid, test `libata.force=1:80c`.
-3. On boot, VGA (`tty1`) and COM1 (`ttyS0`, 115200 8N1) print the DHCP IP (or `169.254.3.3/16` link-local fallback if no DHCP server responds).
-4. SSH uses your pre-baked `~/.ssh/id_ed25519.pub` key (`PermitRootLogin prohibit-password`; console-only password is `p3`). Persistent dev SSH host keys are baked across rebuilds.
-5. Expand partition 2 to fill the SSD: `ssh root@<ip> p3-expand-root`.
-
-## Remote Kernel & GeForce2 MX (NV11) Driver Dev Loop
+## Remote Hardware Dev Loop
 
 ```bash
-# Fast incremental kernel rebuild + safe kexec-then-promote deploy
-# Uploads to /boot/bzImage.test, kexecs, and promotes to /boot/bzImage ONLY once SSH returns
-# with a new boot_id. If a new kernel panics, panic=10 oops=panic reboots back into the good kernel.
+# Fast incremental kernel rebuild + safe kexec-then-promote deploy:
+# Uploads /boot/bzImage.test, stamps a unique p3_deploy=<token> on the kexec cmdline,
+# and promotes to /boot/bzImage ONLY if SSH returns with BOTH a new boot_id AND the
+# matching token in /proc/cmdline (preventing false promotion after a panic reboot).
 make kernel
 make deploy-kexec HOST=<p3-ip>
 
-# Cross-compile, install, depmod & modprobe an out-of-tree module
-make deploy-mod HOST=<p3-ip> MODULE=drivers/p3_nv11_probe
+# Cross-compile, install, depmod & modprobe nv11drm.ko
+make deploy-mod HOST=<p3-ip> MODULE=drivers/nv11drm
 
-# Capture live kernel dmesg / oopses over UDP if a GPU driver hangs the display
+# Run P3Mark 2001 live on the attached VGA monitor
+ssh root@<p3-ip> 'p3mark --present --loop'
+ssh root@<p3-ip> 'p3mark --present --bpp 16 --loop'
+
+# Capture live kernel dmesg / oopses over UDP
 make netconsole-listen
-# (and on the P3): p3-netconsole <dev-host-ip> 6666
+# (on the P3): p3-netconsole <dev-host-ip> 6666
 ```
 
-### Hardware Notes for Future NV11 Driver Work
-- **PAT is disabled on Pentium III:** Linux disables Page Attribute Table (PAT) on this CPU family due to a Pentium III erratum (`arch/x86/kernel/cpu/intel.c`). Use MTRR write-combining via `arch_phys_wc_add()` rather than relying on `ioremap_wc()` alone for framebuffer performance.
-- **MMIO tracing included:** `CONFIG_FTRACE=y`, `CONFIG_MMIOTRACE=y`, `CONFIG_DYNAMIC_DEBUG=y`, `CONFIG_X86_MSR=y`, `CONFIG_DRM_NOUVEAU=m`, and `CONFIG_FB_RIVA=m` are enabled so you can trace reference NV11 register sequences directly from `nouveau` or `rivafb` before loading your own driver.
+## License
+
+Userland libraries, benchmarks, tools, and scripts are MIT-licensed; `drivers/nv11drm/` is dual-licensed (`GPL-2.0 OR MIT`) and `drivers/p3_nv11_probe/` is `GPL-2.0`. See [LICENSE](LICENSE).

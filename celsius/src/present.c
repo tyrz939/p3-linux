@@ -1,11 +1,24 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Fullscreen output: two colour buffers around one depth buffer, shown with
+ * Fullscreen output: three colour buffers around one depth buffer, shown with
  * plain DRM modesetting ioctls. Whatever happens to the process, the kernel
  * drops its framebuffers when the descriptor closes and puts the previous
  * picture, normally the text console, back.
+ *
+ * The kernel flips at once, without waiting for the GPU, so somebody has to wait
+ * for a frame to be finished before asking. Doing that in the present call that
+ * ends the frame leaves the GPU idle while the CPU records, and the CPU while the
+ * GPU draws. So that call only queues the frame, and the next one shows it:
+ *
+ *	front	on the screen
+ *	queued	submitted; the GPU is probably busy with it
+ *	back	the application records commands for it
+ *
+ * If there is no memory for a third buffer, every frame is waited for and shown
+ * before the application goes on.
  */
 #include <stdlib.h>
+#include <time.h>
 
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
@@ -14,13 +27,18 @@
 
 #define MAX_OBJECTS	8	/* CRTCs, connectors, encoders: a GF2 MX has 2 */
 #define EVENT_TIMEOUT_MS 2000
+#define MAX_BUFFERS	3
+#define NONE		UINT32_MAX
 
 struct cel_display {
 	cel_device *dev;
 	cel_display_info info;
-	cel_target *buf[2];
-	uint32_t fb[2];
-	uint32_t back;			/* index of the one not on screen */
+	cel_target *buf[MAX_BUFFERS];
+	uint32_t fb[MAX_BUFFERS];
+	uint32_t front, queued, back;	/* indices; queued may be NONE */
+	uint32_t queued_fence;
+	bool queued_vsync;
+	int lost;			/* the error that left front unknown, or 0 */
 	uint32_t crtc, connector;
 	struct drm_mode_modeinfo mode;
 	struct drm_mode_crtc before;	/* what cel_display_close() returns to */
@@ -172,6 +190,7 @@ int cel_display_open(cel_device *dev, uint32_t width, uint32_t height, cel_forma
 		.depth = color == CEL_FMT_R5G6B5 ? CEL_FMT_Z16 : CEL_FMT_Z24S8,
 	};
 	struct drm_mode_crtc set;
+	char why[sizeof(dev->err)];
 	cel_display *d;
 	int err;
 
@@ -185,28 +204,38 @@ int cel_display_open(cel_device *dev, uint32_t width, uint32_t height, cel_forma
 	d->info.width = width;
 	d->info.height = height;
 	d->info.color = color;
+	d->queued = NONE;
 
 	err = cel_target_create(dev, &desc, &d->buf[0]);
 	if (!err)
 		err = cel_target_create_sharing(dev, &desc, d->buf[0]->zeta, &d->buf[1]);
+	d->info.buffers = 2;
+	if (!err && !cel_target_create_sharing(dev, &desc, d->buf[0]->zeta, &d->buf[2]))
+		d->info.buffers = 3;
+	else if (!err)
+		dev->err[0] = '\0';	/* that is no failure */
 	if (!err)
 		err = find_output(d);
-	for (uint32_t i = 0; !err && i < 2; i++)
+	for (uint32_t i = 0; !err && i < d->info.buffers; i++)
 		err = add_fb(d, i);
 	if (err)
 		goto fail;
 	d->info.refresh_mhz = refresh_mhz(&d->mode);
 
+	/* Do not take over a screen that could not be given back. */
 	d->before.crtc_id = d->crtc;
-	if (cel_drm_ioctl(dev->drm_fd, DRM_IOCTL_MODE_GETCRTC, &d->before))
-		d->before = (struct drm_mode_crtc){ .crtc_id = d->crtc };
+	err = cel_drm_ioctl(dev->drm_fd, DRM_IOCTL_MODE_GETCRTC, &d->before);
+	if (err) {
+		cel_set_error(dev, err, "cannot query the display: %s", strerror(-err));
+		goto fail;
+	}
 
 	/* Fresh buffers are black. */
 	set = (struct drm_mode_crtc){
 		.set_connectors_ptr = to_user(&d->connector),
 		.count_connectors = 1,
 		.crtc_id = d->crtc,
-		.fb_id = d->fb[0],
+		.fb_id = d->fb[d->front],
 		.mode_valid = 1,
 		.mode = d->mode,
 	};
@@ -226,13 +255,10 @@ int cel_display_open(cel_device *dev, uint32_t width, uint32_t height, cel_forma
 	*out = d;
 	return 0;
 fail:
+	memcpy(why, dev->err, sizeof(why));
 	cel_display_close(d);
+	memcpy(dev->err, why, sizeof(why));
 	return err;
-}
-
-cel_target *cel_display_backbuffer(cel_display *d)
-{
-	return d->buf[d->back];
 }
 
 void cel_display_get_info(const cel_display *d, cel_display_info *info)
@@ -240,88 +266,184 @@ void cel_display_get_info(const cel_display *d, cel_display_info *info)
 	*info = d->info;
 }
 
-/* Block until the kernel reports the flip. */
+static int64_t now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * (int64_t)1000 + t.tv_nsec / 1000000;
+}
+
+/* Is the event of the flip we wait for among these? -EIO: they make no sense. */
+static int find_flip(const cel_display *d, const uint8_t *events, size_t size)
+{
+	for (size_t pos = 0; pos < size;) {
+		struct drm_event_vblank v = { 0 };
+
+		if (size - pos < sizeof(v.base))
+			return -EIO;
+		memcpy(&v.base, &events[pos], sizeof(v.base));
+		if (v.base.length < sizeof(v.base) || v.base.length > size - pos)
+			return -EIO;
+		if (v.base.type == DRM_EVENT_FLIP_COMPLETE && v.base.length >= sizeof(v)) {
+			memcpy(&v, &events[pos], sizeof(v));
+			/* Kernels before 4.12 do not fill in the CRTC. */
+			if (v.user_data == d->dev->flip_cookie &&
+			    (v.crtc_id == d->crtc || !v.crtc_id))
+				return 1;
+		}
+		pos += v.base.length;	/* not ours, or left over from an earlier display */
+	}
+	return 0;
+}
+
+/* Block until the kernel reports the last flip. */
 static int wait_flip(cel_display *d)
 {
-	/* Whole events only; ours is the only kind this descriptor asks for. */
-	union {
-		struct drm_event base;
-		struct drm_event_vblank vblank;
-		uint8_t bytes[256];
-	} ev;
+	const int64_t deadline = now_ms() + EVENT_TIMEOUT_MS;
+	uint8_t events[256];	/* read() only returns whole ones */
 
 	for (;;) {
-		int n = cel_drm.read(d->dev->drm_fd, &ev, sizeof(ev), EVENT_TIMEOUT_MS);
+		int64_t left = deadline - now_ms();
+		int n, err;
 
+		if (left > 0) {
+			n = cel_drm.read(d->dev->drm_fd, events, sizeof(events), (int)left);
+		} else {
+			n = -1;
+			errno = ETIME;
+		}
 		if (n < 0 && (errno == EINTR || errno == EAGAIN))
 			continue;
-		if (n < 0)
-			return cel_set_error(d->dev, -errno, "page flip did not complete: %s",
-					     strerror(errno));
-		for (int pos = 0; pos + (int)sizeof(ev.base) <= n;) {
-			struct drm_event e;
-
-			memcpy(&e, &ev.bytes[pos], sizeof(e));
-			if (e.type == DRM_EVENT_FLIP_COMPLETE)
-				return 0;
-			if (e.length < sizeof(e))
-				break;
-			pos += (int)e.length;
-		}
+		if (n > 0)
+			err = find_flip(d, events, (size_t)n);
+		else
+			err = n ? -errno : -EIO;	/* 0: end of file */
+		if (err > 0)
+			return 0;
+		if (err)
+			return cel_set_error(d->dev, err, "page flip did not complete: %s",
+					     strerror(-err));
 	}
 }
 
-int cel_display_present(cel_display *d, bool vsync)
+/* Put the queued frame on the screen; the one before it is free after that. */
+static int show_queued(cel_display *d)
 {
 	struct drm_mode_crtc_page_flip flip = {
 		.crtc_id = d->crtc,
-		.fb_id = d->fb[d->back],
-		.flags = DRM_MODE_PAGE_FLIP_EVENT | (vsync ? 0 : DRM_MODE_PAGE_FLIP_ASYNC),
+		.fb_id = d->fb[d->queued],
+		.flags = DRM_MODE_PAGE_FLIP_EVENT |
+			 (d->queued_vsync ? 0 : DRM_MODE_PAGE_FLIP_ASYNC),
+		.user_data = ++d->dev->flip_cookie,
 	};
-	int err = cel_wait_idle(d->dev);
+	int err = d->queued_fence ? cel_wait_fence(d->dev, d->queued_fence, -1) : 0;
 
 	if (err)
 		return err;
 	err = cel_drm_ioctl(d->dev->drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
 	if (err)
 		return cel_set_error(d->dev, err, "page flip failed: %s", strerror(-err));
-	/* Only then is the old front buffer off the screen and free to draw to. */
 	err = wait_flip(d);
+	if (err) {	/* Either of the two may be on the screen, now or later. */
+		d->lost = err;
+		return err;
+	}
+	d->front = d->queued;
+	d->queued = NONE;
+	return 0;
+}
+
+static int check_lost(cel_display *d)
+{
+	return d->lost ? cel_set_error(d->dev, d->lost, "an earlier page flip did not complete") : 0;
+}
+
+cel_target *cel_display_backbuffer(cel_display *d)
+{
+	/* With front unknown, any buffer may be the one on the screen. */
+	return check_lost(d) ? NULL : d->buf[d->back];
+}
+
+int cel_display_present(cel_display *d, bool vsync)
+{
+	uint32_t fence;
+	int err = check_lost(d);
+
+	if (!err)
+		err = cel_device_last_fence(d->dev, &fence);
+	if (!err && d->queued != NONE)
+		err = show_queued(d);
 	if (err)
 		return err;
-	d->back ^= 1;
+
+	d->queued = d->back;
+	d->queued_fence = fence;
+	d->queued_vsync = vsync;
+	if (d->info.buffers == 2) {
+		err = show_queued(d);
+		if (err) {
+			d->queued = NONE;	/* and it stays the back buffer */
+			return err;
+		}
+		d->back ^= 1;
+	} else {
+		d->back = 3 - d->front - d->queued;	/* the third one */
+	}
 	d->info.presents++;
 	return 0;
 }
 
+int cel_display_finish(cel_display *d)
+{
+	int err = check_lost(d);
+
+	return err || d->queued == NONE ? err : show_queued(d);
+}
+
+/* Go on after an error, but remember the first one. */
+static void note_error(cel_display *d, int *first, int err, const char *what)
+{
+	if (!err || *first)
+		return;
+	*first = err;
+	cel_set_error(d->dev, err, "%s: %s", what, strerror(-err));
+}
+
 int cel_display_close(cel_display *d)
 {
-	int err = 0;
+	int fd, first = 0;
 
 	if (!d)
 		return 0;
-	cel_wait_idle(d->dev);
+	fd = d->dev->drm_fd;
 	if (d->set) {
 		struct drm_mode_crtc off = { .crtc_id = d->crtc };
+		bool restored = false;
 
+		note_error(d, &first, cel_wait_idle(d->dev), "the last frame was not finished");
 		/* Another client's picture, if there was one. */
 		if (d->before.mode_valid && d->before.fb_id) {
+			int err;
+
 			d->before.set_connectors_ptr = to_user(&d->connector);
 			d->before.count_connectors = 1;
-			err = cel_drm_ioctl(d->dev->drm_fd, DRM_IOCTL_MODE_SETCRTC, &d->before);
+			err = cel_drm_ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &d->before);
+			restored = !err;
+			note_error(d, &first, err, "cannot restore the display");
 		}
 		/* Otherwise nothing; nv11drm then goes back to the VGA console. */
-		if (err || !d->before.mode_valid || !d->before.fb_id)
-			err = cel_drm_ioctl(d->dev->drm_fd, DRM_IOCTL_MODE_SETCRTC, &off);
-		if (err)
-			cel_set_error(d->dev, err, "cannot restore the display: %s", strerror(-err));
+		if (!restored)
+			note_error(d, &first, cel_drm_ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &off),
+				   "cannot turn the display off");
 	}
-	for (uint32_t i = 0; i < 2; i++)
+	for (uint32_t i = 0; i < MAX_BUFFERS; i++)
 		if (d->fb[i])
-			cel_drm_ioctl(d->dev->drm_fd, DRM_IOCTL_MODE_RMFB, &d->fb[i]);
-	/* The second one only borrows the depth buffer. */
-	cel_target_destroy(d->buf[1]);
-	cel_target_destroy(d->buf[0]);
+			note_error(d, &first, cel_drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &d->fb[i]),
+				   "cannot remove a framebuffer");
+	/* The others only borrow the depth buffer of the first. */
+	for (uint32_t i = MAX_BUFFERS; i--;)
+		cel_target_destroy(d->buf[i]);
 	free(d);
-	return err;
+	return first;
 }

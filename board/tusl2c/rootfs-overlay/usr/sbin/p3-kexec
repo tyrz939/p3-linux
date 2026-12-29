@@ -1,10 +1,18 @@
 #!/bin/sh
 # Fast-reboot into a kernel image via kexec, skipping BIOS POST (~2 seconds).
-# Usage: p3-kexec [/boot/bzImage]
+# Usage: p3-kexec [/boot/bzImage] [extra cmdline tokens...]
 set -eu
 
 KERNEL="${1:-/boot/bzImage}"
-CMDLINE="$(cat /proc/cmdline)"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+# Strip any previous p3_deploy=* token and append caller-supplied tokens
+CMDLINE="$(tr ' ' '\n' < /proc/cmdline | grep -v '^p3_deploy=' | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+if [ "$#" -gt 0 ]; then
+  CMDLINE="$CMDLINE $*"
+fi
 
 ROOT_FSTYPE=$(findmnt -n -o FSTYPE / 2>/dev/null || awk '$2 == "/" {print $3; exit}' /proc/mounts)
 if [ "$ROOT_FSTYPE" = "rootfs" ] || [ "$ROOT_FSTYPE" = "tmpfs" ]; then
@@ -20,16 +28,32 @@ fi
 echo "Loading $KERNEL with cmdline: $CMDLINE"
 kexec -l "$KERNEL" --command-line="$CMDLINE"
 
-# Flush buffers and cleanly remount all filesystems read-only before kexec
+# Flush buffers and cleanly remount root read-only before kexec, verifying /proc/mounts
 sync
 if [ -w /proc/sysrq-trigger ]; then
   echo s > /proc/sysrq-trigger 2>/dev/null || true
-  sleep 0.3
+  sleep 0.2
   echo u > /proc/sysrq-trigger 2>/dev/null || true
-  sleep 0.3
 else
   mount -o remount,ro / 2>/dev/null || true
 fi
+
+# Poll up to 3s for root to transition to read-only; abort if still writable
+RO_OK=0
+i=0
+while [ "$i" -lt 30 ]; do
+  if awk '$2 == "/" && $4 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }' /proc/mounts; then
+    RO_OK=1
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+if [ "$RO_OK" -ne 1 ]; then
+  echo "ERROR: Root filesystem did not transition to read-only within 3s; aborting kexec." >&2
+  exit 1
+fi
+sync
 
 echo "Executing kexec..."
 exec kexec -e

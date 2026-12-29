@@ -168,11 +168,31 @@ static bool dxt_refit(const vec3 px[16], uint32_t bits, vec3 *e0, vec3 *e1)
 	return true;
 }
 
+/* The two colours of a block that are farthest apart. */
+static void farthest_pair(const vec3 px[16], vec3 *a, vec3 *b)
+{
+	float most = 0;
+
+	*a = *b = px[0];
+	for (int i = 1; i < 16; i++) {
+		for (int k = 0; k < i; k++) {
+			const vec3 d = vsub(px[i], px[k]);
+
+			if (vdot(d, d) <= most)
+				continue;
+			most = vdot(d, d);
+			*a = px[i];
+			*b = px[k];
+		}
+	}
+}
+
 /* End points along the block's principal axis, then refined for their indices. */
 static void dxt_color_block(const vec3 px[16], uint8_t out[8])
 {
-	vec3 mean = v3(0, 0, 0), axis = v3(0.58f, 0.6f, 0.55f), a, b;
+	vec3 mean = v3(0, 0, 0), axis = v3(0, 0, 0), a, b, column[3];
 	float c[6] = { 0 }, lo = 1e9f, hi = -1e9f, error = 0;
+	int widest;
 	uint32_t e0, e1, bits = 0;
 
 	for (int i = 0; i < 16; i++)
@@ -187,6 +207,21 @@ static void dxt_color_block(const vec3 px[16], uint8_t out[8])
 		c[4] += d.y * d.z;
 		c[5] += d.z * d.z;
 	}
+	/*
+	 * Start from the covariances of the channel that varies most, plus those of the
+	 * others, signed so that nothing cancels. A fixed direction can be orthogonal to the
+	 * block's own: grey is, for red against green.
+	 */
+	column[0] = v3(c[0], c[1], c[2]);
+	column[1] = v3(c[1], c[3], c[4]);
+	column[2] = v3(c[2], c[4], c[5]);
+	widest = c[0] >= c[3] && c[0] >= c[5] ? 0 : c[3] >= c[5] ? 1 : 2;
+	for (int k = 0; k < 3; k++) {
+		const vec3 v = column[(widest + k) % 3];
+
+		axis = vmad(axis, v, vdot(axis, v) < 0 ? -1 : 1);
+	}
+	axis = vnorm(axis);
 	for (int k = 0; k < 4; k++) {	/* power iteration */
 		vec3 n = v3(c[0] * axis.x + c[1] * axis.y + c[2] * axis.z,
 			    c[1] * axis.x + c[3] * axis.y + c[4] * axis.z,
@@ -204,6 +239,11 @@ static void dxt_color_block(const vec3 px[16], uint8_t out[8])
 	}
 	e0 = to565(vmad(mean, axis, hi));
 	e1 = to565(vmad(mean, axis, lo));
+	if (e0 == e1 && c[0] + c[3] + c[5] > 0.01f) {	/* the axis is no good after all */
+		farthest_pair(px, &a, &b);
+		e0 = to565(a);
+		e1 = to565(b);
+	}
 	if (e0 != e1)
 		bits = dxt_indices(px, e0, e1, &error);
 	for (int k = 0; k < 3 && e0 != e1 && dxt_refit(px, bits, &a, &b); k++) {
@@ -291,7 +331,7 @@ static void dxt5_alpha_block(const uint8_t v[16], uint8_t out[8])
 }
 
 /* DXT1, or DXT5 with an alpha block in front of every colour block. */
-static void dxt_encode(const uint32_t *px, uint32_t w, uint32_t h, bool alpha, uint8_t *out)
+void pm_dxt_encode(const uint32_t *px, uint32_t w, uint32_t h, bool alpha, uint8_t *out)
 {
 	for (uint32_t y = 0; y < h; y += 4) {
 		for (uint32_t x = 0; x < w; x += 4) {
@@ -368,9 +408,11 @@ static void upload_levels(struct pm_app *a, cel_texture *tex, uint32_t face, str
 	uint8_t *packed = dxt || flags & PM_TEX_GREY ?
 			  malloc((size_t)(img.w + 3) / 4 * ((img.h + 3) / 4) * 32) : NULL;
 
+	if (!packed && (dxt || flags & PM_TEX_GREY))
+		pm_die(a, "no memory to pack a texture");
 	for (uint32_t l = 0; l < levels; l++) {
 		if (dxt)
-			dxt_encode(img.px, img.w, img.h, flags & PM_TEX_DXT5, packed);
+			pm_dxt_encode(img.px, img.w, img.h, flags & PM_TEX_DXT5, packed);
 		else if (packed)
 			convert(img.px, img.w, img.h, packed);
 		if (cel_texture_upload(tex, face, l, packed ? (void *)packed : (void *)img.px, 0))

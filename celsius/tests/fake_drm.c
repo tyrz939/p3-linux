@@ -41,6 +41,7 @@ static struct {
 	uint32_t top[3];
 	uint32_t maps;
 	bool open, channel, dead, notifier;
+	uint32_t wild;		/* looks at a GPU that left the ring, plus one */
 	uint32_t userd[NV11_USERD_SIZE / 4];
 	uint32_t objects;
 	struct fake_drm_stats stats;
@@ -48,6 +49,9 @@ static struct {
 	uint32_t shown;		/* fb id */
 	uint32_t events;	/* flips to report */
 	bool event_late;	/* the next read is interrupted */
+	uint64_t cookie;	/* of the last flip */
+	enum fake_flip flip;
+	unsigned long fail;	/* ioctl */
 	struct fake_drm_screen screen;
 	char error[160];
 } k;
@@ -133,18 +137,71 @@ static int nv11_gem_new(struct drm_nv11_gem_new *r)
 	return 0;
 }
 
-/* The GPU only makes progress here, i.e. as slowly as possible. */
+/* What follows the packet or jump at pos. */
+static uint32_t next_position(uint32_t pos)
+{
+	uint32_t h;
+
+	if (pos & 3 || pos > AGP_SIZE - 4)
+		return pos + 4;		/* sw_gpu_run() will complain */
+	memcpy(&h, k.gpu.agp.p + pos, 4);
+	return NV06C_IS_JUMP(h) ? NV06C_JUMP_OFFSET(h) : pos + 4 + NV06C_METHOD_COUNT(h) * 4;
+}
+
+/* Do commands the GPU has not got to yet draw to the surface at this offset? */
+static bool will_draw_to(uint32_t offset)
+{
+	const uint32_t put = k.userd[NV11_USERD_DMA_PUT / 4];
+	uint32_t color = k.gpu.reg[NV10TCL_COLOR_OFFSET / 4];
+	uint32_t dst = k.gpu.surf2d[NV10_SURF2D_OFFSET_DESTIN / 4];
+
+	for (uint32_t pos = k.userd[NV11_USERD_DMA_GET / 4]; pos != put; pos = next_position(pos)) {
+		uint32_t h, mthd, subc;
+
+		memcpy(&h, k.gpu.agp.p + pos, 4);
+		if (NV06C_IS_JUMP(h))
+			continue;
+		mthd = NV06C_METHOD_ADDR(h);
+		subc = NV06C_METHOD_SUBC(h);
+		for (uint32_t i = 1; i <= NV06C_METHOD_COUNT(h); i++) {
+			uint32_t v;
+
+			memcpy(&v, k.gpu.agp.p + pos + i * 4, 4);
+			if (subc == SUBCH_3D && mthd == NV10TCL_COLOR_OFFSET)
+				color = v;
+			else if (subc == SUBCH_SURF2D && mthd == NV10_SURF2D_OFFSET_DESTIN)
+				dst = v;
+			else if ((subc == SUBCH_3D && v && color == offset &&
+				  (mthd == NV10TCL_VERTEX_BEGIN_END ||
+				   mthd == NV10TCL_VERTEX_BUFFER_BEGIN_END)) ||
+				 (dst == offset && ((subc == SUBCH_GDI && mthd == NV04_GDI_RECT_SIZE(0)) ||
+						    (subc == SUBCH_BLIT && mthd == NV15_BLIT_SIZE))))
+				return true;
+			if (!NV06C_METHOD_IS_NONINC(h))
+				mthd += 4;
+		}
+	}
+	return false;
+}
+
+/* The GPU only makes progress here, and never more than asked for. */
 static int nv11_wait_fence(struct drm_nv11_wait_fence *r)
 {
 	uint32_t get = k.userd[NV11_USERD_DMA_GET / 4], put = k.userd[NV11_USERD_DMA_PUT / 4];
 
 	if (!k.channel || r->chid != 7 || r->pad)
 		return violation("WAIT_FENCE on channel %u", r->chid);
-	if (!k.dead) {
-		uint32_t end = sw_gpu_run(&k.gpu, &k.gpu.agp, get, put);
+	if (k.wild) {
+		k.userd[NV11_USERD_DMA_GET / 4] = AGP_SIZE + 4 * k.wild++;
+		if (k.wild == 100000)
+			violation("still waiting for a GPU that left the ring");
+		return refuse(r->timeout_ns < 0 || k.wild >= 100000 ? EIO : ETIME);
+	}
+	while (!k.dead && get != put && (int32_t)(k.gpu.reference - r->fence) < 0) {
+		uint32_t end = sw_gpu_run(&k.gpu, &k.gpu.agp, get, next_position(get));
 
 		k.stats.jumps_back += end < get;
-		k.userd[NV11_USERD_DMA_GET / 4] = end;
+		k.userd[NV11_USERD_DMA_GET / 4] = get = end;
 		k.userd[NV11_USERD_REFERENCE / 4] = k.gpu.reference;
 		if (k.gpu.fault[0]) {
 			violation("GPU fault: %s", k.gpu.fault);
@@ -218,6 +275,8 @@ static int nv11_show(uint32_t id, const struct drm_mode_modeinfo *m)
 	k.screen.pitch = f->pitch;
 	k.screen.format = f->format;
 	k.screen.pixels = k.gpu.vram.p + find_bo(f->bo)->offset;
+	if (will_draw_to(find_bo(f->bo)->offset) && !k.dead)
+		return violation("showing a buffer the GPU still draws to");
 	k.shown = id;
 	return 0;
 }
@@ -308,8 +367,13 @@ static int nv11_kms_ioctl(unsigned long request, void *arg)
 			return violation("bad PAGE_FLIP");
 		if (k.events)
 			return refuse(EBUSY);
-		if (!k.dead && k.userd[NV11_USERD_DMA_GET / 4] != k.userd[NV11_USERD_DMA_PUT / 4])
-			return violation("flip to a buffer the GPU still draws to");
+		if (r->fb_id == k.shown)
+			return violation("flip to the buffer on screen");
+		if (!r->user_data || r->user_data == k.cookie)
+			return violation("flip cookie %llu used twice", (unsigned long long)r->user_data);
+		k.screen.busy_flips +=
+			k.userd[NV11_USERD_DMA_GET / 4] != k.userd[NV11_USERD_DMA_PUT / 4];
+		k.cookie = r->user_data;
 		k.events = 1;
 		k.event_late = true;
 		if (r->flags & DRM_MODE_PAGE_FLIP_ASYNC)
@@ -581,6 +645,10 @@ static int fake_ioctl(int fd, unsigned long request, void *arg)
 {
 	if (fd != FAKE_FD || !k.open)
 		return violation("ioctl on a foreign descriptor");
+	if (request == k.fail) {
+		k.fail = 0;
+		return refuse(EIO);
+	}
 	if (request == DRM_IOCTL_VERSION) {
 		struct drm_version *v = arg;
 		const char *name = k.driver == FAKE_NV11DRM ? NV11_DRM_NAME : "nouveau";
@@ -633,10 +701,8 @@ static int fake_munmap(void *p, size_t size)
 
 static int fake_read(int fd, void *buf, size_t size, int timeout_ms)
 {
-	struct drm_event_vblank ev = {
-		.base = { DRM_EVENT_FLIP_COMPLETE, sizeof(ev) },
-		.crtc_id = CRTC_ID,
-	};
+	struct drm_event_vblank ev[4];
+	size_t n = 0;
 
 	if (fd != FAKE_FD || !k.open || timeout_ms <= 0)
 		return violation("bad read");
@@ -646,11 +712,43 @@ static int fake_read(int fd, void *buf, size_t size, int timeout_ms)
 		k.event_late = false;
 		return refuse(EINTR);
 	}
-	if (size < sizeof(ev))
-		return violation("event does not fit");
+	for (size_t i = 0; i < CEL_ARRAY_SIZE(ev); i++)
+		ev[i] = (struct drm_event_vblank){
+			.base = { DRM_EVENT_FLIP_COMPLETE, sizeof(ev[0]) },
+			.crtc_id = CRTC_ID,
+			.user_data = k.cookie,
+		};
+	switch (k.flip) {
+	case FLIP_LOST:
+		k.events = 0;
+		return refuse(ETIME);
+	case FLIP_EOF:
+		k.events = 0;
+		return 0;
+	case FLIP_GARBAGE:
+		ev[0].base.type = 0x1234;
+		ev[0].base.length = 4;
+		break;
+	case FLIP_STRAY:
+		ev[0].base.type = DRM_EVENT_VBLANK;
+		ev[1].user_data--;
+		ev[2].crtc_id--;
+		n = 3;
+		if (k.events == 1) {	/* first only those, then ours */
+			k.events = 2;
+			memcpy(buf, ev, n * sizeof(ev[0]));
+			return (int)(n * sizeof(ev[0]));
+		}
+		break;
+	default:
+		break;
+	}
+	n = (n + 1) * sizeof(ev[0]);
+	if (size < n)
+		return violation("events do not fit");
 	k.events = 0;
-	memcpy(buf, &ev, sizeof(ev));
-	return sizeof(ev);
+	memcpy(buf, ev, n);
+	return (int)n;
 }
 
 void fake_drm_install(enum fake_driver driver)
@@ -697,8 +795,25 @@ void fake_drm_hang(void)
 	k.dead = true;
 }
 
+void fake_drm_run_wild(void)
+{
+	k.wild = 1;
+	k.userd[NV11_USERD_DMA_GET / 4] = AGP_SIZE;
+}
+
+void fake_drm_break_flips(enum fake_flip how)
+{
+	k.flip = how;
+}
+
+void fake_drm_fail_ioctl(unsigned long request)
+{
+	k.fail = request;
+}
+
 struct fake_drm_stats fake_drm_get_stats(void)
 {
+	k.stats.busy = k.userd[NV11_USERD_DMA_GET / 4] != k.userd[NV11_USERD_DMA_PUT / 4];
 	return k.stats;
 }
 

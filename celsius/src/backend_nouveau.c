@@ -243,109 +243,255 @@ static int acquire_push(cel_device *dev, size_t dwords, struct push_bo **out)
 }
 
 /*
- * Take packets from s starting at *pos and relocations from *rel for as long as
- * the kernel's limits allow. Addresses never occur inside BEGIN/END, so
- * neither do the splits.
+ * The registers that keep an address after the packet that set it. Each chunk is
+ * a submit of its own: the kernel may move every buffer in between, and it only
+ * holds on to those that are listed. So a chunk begins by naming again whatever
+ * the ones before it left in here.
  */
-static int build_chunk(cel_device *dev, const struct cel_stream *s, size_t *pos, size_t *rel,
-		       struct push_bo **out)
+enum live {
+	LIVE_COLOR,
+	LIVE_ZETA,
+	LIVE_TEX0,
+	LIVE_TEX1,
+	LIVE_ARRAY0,
+	LIVE_2D_SOURCE = LIVE_ARRAY0 + CEL_NUM_ATTRS,
+	LIVE_2D_DESTIN,
+	NUM_LIVE,
+};
+
+struct live_regs {
+	const struct cel_reloc *reloc[NUM_LIVE];	/* NULL: no address */
+};
+
+/* 6 NOPs, every register in a packet of its own, VERTEX_ARRAY_VALIDATE */
+#define PROLOGUE_DWORDS	(6 * 2 + NUM_LIVE * 2 + 2)
+
+/* What a method belongs to, or NUM_LIVE. */
+static uint32_t live_slot(uint32_t subc, uint32_t mthd)
+{
+	if (subc == SUBCH_3D) {
+		if (mthd >= NV10TCL_VERTEX_ARRAY_OFFSET(0) &&
+		    mthd < NV10TCL_VERTEX_ARRAY_OFFSET(CEL_NUM_ATTRS) && !(mthd & 4))
+			return LIVE_ARRAY0 + (mthd - NV10TCL_VERTEX_ARRAY_OFFSET(0)) / 8;
+		if (mthd == NV10TCL_COLOR_OFFSET)
+			return LIVE_COLOR;
+		if (mthd == NV10TCL_ZETA_OFFSET)
+			return LIVE_ZETA;
+		if (mthd == NV10TCL_TX_OFFSET(0))
+			return LIVE_TEX0;
+		if (mthd == NV10TCL_TX_OFFSET(1))
+			return LIVE_TEX1;
+	} else if (subc == SUBCH_SURF2D) {
+		if (mthd == NV10_SURF2D_OFFSET_SOURCE)
+			return LIVE_2D_SOURCE;
+		if (mthd == NV10_SURF2D_OFFSET_DESTIN)
+			return LIVE_2D_DESTIN;
+	}
+	/* M2MF gets its addresses and the go-ahead in one packet. */
+	return NUM_LIVE;
+}
+
+static uint32_t live_method(uint32_t slot)
+{
+	switch (slot) {
+	case LIVE_COLOR:
+		return NV06C_METHOD_INC(SUBCH_3D, NV10TCL_COLOR_OFFSET, 1);
+	case LIVE_ZETA:
+		return NV06C_METHOD_INC(SUBCH_3D, NV10TCL_ZETA_OFFSET, 1);
+	case LIVE_TEX0:
+	case LIVE_TEX1:
+		return NV06C_METHOD_INC(SUBCH_3D, NV10TCL_TX_OFFSET(slot - LIVE_TEX0), 1);
+	case LIVE_2D_SOURCE:
+		return NV06C_METHOD_INC(SUBCH_SURF2D, NV10_SURF2D_OFFSET_SOURCE, 1);
+	case LIVE_2D_DESTIN:
+		return NV06C_METHOD_INC(SUBCH_SURF2D, NV10_SURF2D_OFFSET_DESTIN, 1);
+	default:
+		return NV06C_METHOD_INC(SUBCH_3D,
+					NV10TCL_VERTEX_ARRAY_OFFSET(slot - LIVE_ARRAY0), 1);
+	}
+}
+
+/* A position in a stream, between two packets. */
+struct cursor {
+	size_t dword, reloc;
+	struct live_regs live;
+};
+
+/* Step over one packet. False if the stream ends inside it. */
+static bool next_packet(const struct cel_stream *s, struct cursor *c)
+{
+	const uint32_t h = s->dw[c->dword];
+	const size_t next = c->dword + 1 + NV06C_METHOD_COUNT(h);
+	const uint32_t step = NV06C_METHOD_IS_NONINC(h) ? 0 : 4;
+
+	if (next > s->n)
+		return false;
+	for (size_t i = c->dword + 1; i < next; i++) {
+		const struct cel_reloc *r = NULL;
+		uint32_t slot = live_slot(NV06C_METHOD_SUBC(h), NV06C_METHOD_ADDR(h) +
+					  (uint32_t)(i - c->dword - 1) * step);
+
+		if (c->reloc < s->num_reloc && s->reloc[c->reloc].dword == i)
+			r = &s->reloc[c->reloc++];
+		if (slot < NUM_LIVE)
+			c->live.reloc[slot] = r;
+	}
+	c->dword = next;
+	return true;
+}
+
+/*
+ * Move *c to where the chunk that starts there has to end. Packets with addresses
+ * never occur inside BEGIN/END, so neither do the splits.
+ */
+static int plan_chunk(const struct cel_stream *s, struct cursor *c)
+{
+	/* One buffer slot per relocation at worst, and one for the pushbuffer. */
+	const size_t max = CEL_MIN(NOUVEAU_GEM_MAX_RELOCS, NOUVEAU_GEM_MAX_BUFFERS - 1) - NUM_LIVE;
+	const size_t first = c->reloc;
+
+	if (s->num_reloc - first <= max) {	/* all of it */
+		c->dword = s->n;
+		c->reloc = s->num_reloc;
+		return 0;
+	}
+	while (c->dword < s->n) {
+		struct cursor next = *c;
+
+		if (!next_packet(s, &next))
+			return -EINVAL;
+		if (next.reloc - first > max)
+			return next.dword == c->dword ? -E2BIG : 0;
+		*c = next;
+	}
+	return 0;
+}
+
+static int add_reloc(struct nouveau_device *nv, uint32_t *map, uint32_t push_index,
+		     uint32_t dword, const struct cel_reloc *r)
+{
+	int index = list_buffer(nv, r->buf, gem_domain(r->buf), r->write);
+
+	if (index < 0 || nv->num_reloc == NOUVEAU_GEM_MAX_RELOCS)
+		return -E2BIG;
+	/* Baked state may hold an address from before the buffer moved. */
+	map[dword] = r->buf->offset + r->delta;
+	nv->reloc[nv->num_reloc++] = (struct drm_nouveau_gem_pushbuf_reloc){
+		.reloc_bo_index = push_index,
+		.reloc_bo_offset = dword * 4,
+		.bo_index = (uint32_t)index,
+		.flags = NOUVEAU_GEM_RELOC_LOW,
+		.data = r->delta,
+	};
+	return 0;
+}
+
+/* Copy the packets from one cursor to the other, behind the live addresses. */
+static int build_chunk(cel_device *dev, const struct cel_stream *s, const struct cursor *from,
+		       const struct cursor *to, struct push_bo **out, size_t *dwords)
 {
 	struct nouveau_device *nv = dev->priv;
-	const size_t start = *pos, first = *rel;
-	size_t end = s->n, last = first;
+	const size_t len = to->dword - from->dword;
 	struct push_bo *p;
+	uint32_t push_index, at = 0;
+	bool target = false, arrays = false;
 	uint32_t *map;
-	int push_index, err;
+	int err;
 
 	if (!++nv->serial)
 		nv->serial = 1;
 	nv->num_bo = 0;
 	nv->num_reloc = 0;
 
-	/* Find the first packet that does not fit any more. */
-	if (s->num_reloc - first > 0) {
-		size_t at = start;
-
-		while (at < s->n) {
-			size_t next = at + 1 + NV06C_METHOD_COUNT(s->dw[at]), n = last;
-
-			while (n < s->num_reloc && s->reloc[n].dword < next)
-				n++;
-			/* One buffer slot per relocation at worst, one for p. */
-			if (n - first > NOUVEAU_GEM_MAX_RELOCS - 1)
-				break;
-			at = next;
-			last = n;
-		}
-		if (at == start)
-			return -E2BIG;
-		end = CEL_MIN(at, s->n);
-	}
-
-	err = acquire_push(dev, end - start + SUFFIX_DWORDS, &p);
+	err = acquire_push(dev, PROLOGUE_DWORDS + len + SUFFIX_DWORDS, &p);
 	if (err)
 		return err;
-	push_index = list_buffer(nv, &p->buf, nv->push_domain, false);
+	push_index = (uint32_t)list_buffer(nv, &p->buf, nv->push_domain, false);
 	map = p->buf.map;
-	memcpy(map, s->dw + start, (end - start) * 4);
-	memset(map + (end - start), 0, SUFFIX_DWORDS * 4);
 
-	for (size_t i = first; i < last; i++) {
-		const struct cel_reloc *r = &s->reloc[i];
-		uint32_t dword = (uint32_t)(r->dword - start);
-		int index = list_buffer(nv, r->buf, gem_domain(r->buf), r->write);
-
-		if (index < 0)
-			return -E2BIG;
-		/* Baked state may hold an address from before the buffer moved. */
-		map[dword] = r->buf->offset + r->delta;
-		nv->reloc[nv->num_reloc++] = (struct drm_nouveau_gem_pushbuf_reloc){
-			.reloc_bo_index = (uint32_t)push_index,
-			.reloc_bo_offset = dword * 4,
-			.bo_index = (uint32_t)index,
-			.flags = NOUVEAU_GEM_RELOC_LOW,
-			.data = r->delta,
-		};
+	for (uint32_t i = 0; !err && i < NUM_LIVE; i++) {
+		if (!from->live.reloc[i])
+			continue;
+		if (i <= LIVE_ZETA && !target) {	/* see begin_rt() in cmdbuf.c */
+			target = true;
+			for (int j = 0; j < 6; j++) {
+				map[at++] = NV06C_METHOD_INC(SUBCH_3D, NV10TCL_NOP, 1);
+				map[at++] = 0;
+			}
+		}
+		arrays |= i >= LIVE_ARRAY0 && i < LIVE_2D_SOURCE;
+		map[at++] = live_method(i);
+		err = add_reloc(nv, map, push_index, at++, from->live.reloc[i]);
 	}
-	*pos = end;
-	*rel = last;
+	if (arrays) {
+		map[at++] = NV06C_METHOD_INC(SUBCH_3D, NV10TCL_VERTEX_ARRAY_VALIDATE, 1);
+		map[at++] = 0;
+	}
+
+	memcpy(&map[at], s->dw + from->dword, len * 4);
+	for (size_t i = from->reloc; !err && i < to->reloc; i++)
+		err = add_reloc(nv, map, push_index,
+				at + (uint32_t)(s->reloc[i].dword - from->dword), &s->reloc[i]);
+	at += (uint32_t)len;
+	memset(&map[at], 0, SUFFIX_DWORDS * 4);
+	*dwords = at + SUFFIX_DWORDS;
 	*out = p;
+	return err;
+}
+
+static int submit_chunk(cel_device *dev, struct push_bo *p, size_t dwords, uint32_t fence)
+{
+	struct nouveau_device *nv = dev->priv;
+	struct drm_nouveau_gem_pushbuf_push push = { .length = dwords * 4 };
+	/* suffix0 = 0 never matches, so the kernel writes the jump back. */
+	struct drm_nouveau_gem_pushbuf req = {
+		.channel = (uint32_t)nv->channel,
+		.nr_buffers = nv->num_bo,
+		.buffers = (uintptr_t)nv->bo,
+		.nr_relocs = nv->num_reloc,
+		.nr_push = 1,
+		.relocs = (uintptr_t)nv->reloc,
+		.push = (uintptr_t)&push,
+	};
+	int err = cel_drm_ioctl(dev->drm_fd, DRM_IOCTL_NOUVEAU_GEM_PUSHBUF, &req);
+
+	if (err)
+		return err;
+	p->busy = true;
+	p->fence = fence;
+	for (uint32_t i = 0; i < nv->num_bo; i++)
+		nv->bo_buf[i]->offset = (uint32_t)nv->bo[i].presumed.offset;
 	return 0;
 }
 
 static int nouveau_submit(cel_device *dev, const struct cel_stream *s, uint32_t fence)
 {
-	struct nouveau_device *nv = dev->priv;
-	size_t pos = 0, rel = 0;
+	struct cursor from = { 0 }, to = { 0 };
 
+	/* A stream that cannot be split must not get half way. */
 	do {
-		size_t start = pos;
-		struct push_bo *p = NULL;
-		int err = build_chunk(dev, s, &pos, &rel, &p);
-		struct drm_nouveau_gem_pushbuf_push push = {
-			.length = (pos - start + SUFFIX_DWORDS) * 4,
-		};
-		/* suffix0 = 0 never matches, so the kernel writes the jump back. */
-		struct drm_nouveau_gem_pushbuf req = {
-			.channel = (uint32_t)nv->channel,
-			.nr_buffers = nv->num_bo,
-			.buffers = (uintptr_t)nv->bo,
-			.nr_relocs = nv->num_reloc,
-			.nr_push = 1,
-			.relocs = (uintptr_t)nv->reloc,
-			.push = (uintptr_t)&push,
-		};
+		int err = plan_chunk(s, &to);
 
 		if (err)
 			return err;
-		err = cel_drm_ioctl(dev->drm_fd, DRM_IOCTL_NOUVEAU_GEM_PUSHBUF, &req);
-		if (err)
+	} while (to.dword < s->n);
+
+	to = from;
+	do {
+		struct push_bo *p = NULL;
+		size_t dwords;
+		int err = plan_chunk(s, &to);
+
+		if (!err)
+			err = build_chunk(dev, s, &from, &to, &p, &dwords);
+		if (!err)
+			err = submit_chunk(dev, p, dwords, to.dword == s->n ? fence : 0);
+		if (err) {
+			dev->unfenced |= from.dword > 0;
 			return err;
-		p->busy = true;
-		p->fence = fence;
-		for (uint32_t i = 0; i < nv->num_bo; i++)
-			nv->bo_buf[i]->offset = (uint32_t)nv->bo[i].presumed.offset;
-	} while (pos < s->n);
+		}
+		from = to;
+	} while (to.dword < s->n);
 	return 0;
 }
 

@@ -13,7 +13,9 @@ cat /sys/kernel/debug/nv11drm/status
 ```
 
 From C, with libcelsius: `cel_display_open()`, `cel_display_backbuffer()`, `cel_display_present()`,
-`cel_display_close()`; see `celsius.h`.
+`cel_display_finish()`, `cel_display_close()`; see `celsius.h`. There are three buffers if memory allows: a
+frame is shown when the next one is presented, so the GPU can still be drawing it when the call returns.
+`cel_display_finish()` shows the last one.
 
 ## Behaviour
 
@@ -21,6 +23,8 @@ From C, with libcelsius: `cel_display_open()`, `cel_display_backbuffer()`, `cel_
 - XRGB8888, ARGB8888 (alpha ignored) and RGB565, linear or tiled, from `VRAM_LOW` only.
 - While the CRTC is off, the card shows the BIOS text mode and vgacon owns it. Closing the DRM file
   is enough to get there, so a crashed client leaves a usable console.
+- A flip whose vertical blank does not come within 250 ms is made by hand and counted as `forced`.
+- An interrupt source that keeps the line up, 1000 times within 250 ms, is masked: the sound card is on it, too.
 - The first 256 KiB of VRAM hold the VGA text and font. The allocator never hands them out.
 
 ## Facts about the chip that nouveau does not document
@@ -32,6 +36,8 @@ From C, with libcelsius: `cel_display_open()`, `cel_display_backbuffer()`, `cel_
 3. **The extended CRTC registers read as zero while CR1F is locked.** Unlock before saving them.
 4. **DDC of the VGA connector** is CR3F (drive) and CR3E (sense) on head 0.
 5. **The VGA planes are interleaved in VRAM**: plane p, offset o is byte 4·o + p.
+6. **`PMC_INTR_0` lags behind.** Read right after `PCRTC_INTR_0` has been acknowledged, it still shows the
+   vertical blank, although no second interrupt follows. One look there does not tell a stuck source.
 
 ## FIFO watermark
 
@@ -54,6 +60,7 @@ was only tested without load.
 
 ## Not tested
 
+- The forced flip, and the masking of a source that is really stuck: neither has happened yet.
 - The `.shutdown` hook (reboot, kexec). It runs the same restore code as module removal, but with
   clients possibly still open.
 - NV15. The driver stays render only there.

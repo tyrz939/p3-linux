@@ -38,7 +38,7 @@ flowchart TD
 
 ## 2. NV11 (Celsius) Hardware Reality & Verified Linux 6.12 Facts
 
-All kernel references below are verified against `/home/john/Projects/p3-linux/output/build/linux-6.12.119/drivers/gpu/drm/nouveau/` and `drivers/video/fbdev/riva/`.
+All kernel references below are verified against the Buildroot Linux 6.12.119 source tree (`drivers/gpu/drm/nouveau/` and `drivers/video/fbdev/riva/`).
 
 ### 2.1 Silicon Identity, Engine Classes & Limits
 | Feature | NV11 Reality | Source / Note |

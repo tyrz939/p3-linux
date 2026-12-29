@@ -13,6 +13,7 @@ DOCKER_RUN = docker run --rm \
 	-v "$(CURDIR):/work" \
 	-w /work \
 	-e FORCE_UNSAFE_CONFIGURE=1 \
+	-e P3_DEV_HOST_KEY="$(P3_DEV_HOST_KEY)" \
 	$(DOCKER_IMAGE)
 
 DOCKER_RUN_IT = docker run --rm -it \
@@ -76,7 +77,8 @@ sync-ssh-key:
 		cp -f "$(SSH_PUBKEY)" .ssh_authorized_keys; \
 		echo "==> Baking SSH public key from $(SSH_PUBKEY)"; \
 	else \
-		echo "==> Note: $(SSH_PUBKEY) not found; add a key before SSHing (root SSH requires key auth)."; \
+		rm -f .ssh_authorized_keys; \
+		echo "==> Note: $(SSH_PUBKEY) not found; cleared stale .ssh_authorized_keys (root SSH requires key auth)."; \
 	fi
 
 defconfig: fetch-buildroot
@@ -152,22 +154,23 @@ deploy-kexec:
 	./scripts/deploy-kernel.sh "$(HOST)" "$(PORT)" --kexec
 
 deploy-mod: build-module
-	@KO=$$(ls -1 "$(MODULE)"/*.ko | head -n 1); \
+	@set -euo pipefail; \
+	KO=$$(ls -1 "$(MODULE)"/*.ko | head -n 1); \
 	MODNAME=$$(basename "$$KO" .ko); \
 	echo "==> Deploying $$KO to root@$(HOST)..."; \
 	KVER=$$(ssh -p $(PORT) -o StrictHostKeyChecking=accept-new -o BatchMode=yes "root@$(HOST)" 'uname -r'); \
 	ssh -p $(PORT) -o StrictHostKeyChecking=accept-new -o BatchMode=yes "root@$(HOST)" "mkdir -p /lib/modules/$${KVER}/extra"; \
 	scp -P $(PORT) -O -o StrictHostKeyChecking=accept-new -o BatchMode=yes "$$KO" "root@$(HOST):/lib/modules/$${KVER}/extra/"; \
 	ssh -p $(PORT) -o StrictHostKeyChecking=accept-new -o BatchMode=yes "root@$(HOST)" \
-		"depmod -a && (modprobe -r $$MODNAME 2>/dev/null || true); rc=0; modprobe $$MODNAME || rc=\$$?; dmesg | tail -n 20; exit \$$rc"
+		"set -eu; depmod -a; (modprobe -r $$MODNAME 2>/dev/null || true); rc=0; modprobe $$MODNAME || rc=\$$?; dmesg | tail -n 20; exit \$$rc"
 
 netconsole-listen:
 	@echo "==> Listening for p3-linux netconsole UDP logs on port 6666 (Ctrl-C to stop)..."
 	@echo "    On the P3, run: p3-netconsole <this-host-ip> 6666"
-	python3 -u -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("0.0.0.0",6666)); print("Ready."); [print(s.recvfrom(4096)[0].decode("utf-8","replace"), end="", flush=True) for _ in iter(int, 1)]'
+	@python3 -u -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("0.0.0.0",6666)); print("Ready."); exec("while True:\n data,_=s.recvfrom(4096)\n print(data.decode(\"utf-8\",\"replace\"),end=\"\",flush=True)")'
 
 flash-ssd:
-	./scripts/flash-ssd.sh "$(DEV)"
+	./scripts/flash-ssd.sh "$(DEV)" $(FLASH_ARGS)
 
 clean:
 	rm -rf output

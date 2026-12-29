@@ -52,6 +52,9 @@ MODULE_PARM_DESC(modeset, "Drive the VGA connector of an NV11 (default: true)");
 
 #define NV11_CRTC_FIFO_BYTES	1536	/* per head on two-headed chips */
 
+/* A flip waits for the next vblank, 23 ms away at the lowest refresh rate. */
+#define NV11_FLIP_TIMEOUT_MS	250
+
 /* Everything a mode set changes, in the form both directions load. */
 struct nv11_mode_regs {
 	/* PRAMDAC */
@@ -90,22 +93,39 @@ struct nv11_disp {
 
 	spinlock_t cr_lock;		/* CRTC index/data pairs */
 	u8 cr_lock_state;		/* CR1F as found */
+	u32 crystal_khz;
 	bool saved;
+	bool dead;			/* nv11_disp_fini() has been here */
+
+	/*
+	 * Who owns ENGINE_CTRL of head 0: a DDC transfer from start to end, or a
+	 * change between text and graphics. Taken after nv11_hw_enter() and any
+	 * modeset lock.
+	 */
+	struct mutex route_lock;
 	bool text;			/* the saved VGA state is on screen */
-	bool vgacon;			/* there is a VGA text console to hand back */
-	bool dead;			/* shutting down, no more mode sets */
+	u32 ddc_route;			/* ENGINE_CTRL_I2C before the transfer */
+	int ddc_idx;			/* the transfer's nv11_hw_enter() */
 
 	struct nv11_mode_regs bios;
 	struct nv11_mode_regs mode;
 	u32 burst, lwm;			/* CRTC FIFO, bytes */
 	u32 vtotal;			/* lines, for the interrupt handler */
+	u32 line_us;			/* how long one takes, rounded up */
 
-	/* Under drm->event_lock. */
+	/*
+	 * Under drm->event_lock. A pending flip owns its event and one vblank
+	 * reference; nv11_flip_finish() is the only place that gives them up.
+	 */
 	bool flip_pending;
 	u32 flip_start;
 	struct drm_pending_vblank_event *flip_event;
+	const struct drm_crtc_commit *flip_commit;	/* whose flip; only compared */
 
-	u64 vblanks, sync_flips, async_flips, late_flips;
+	/* Also under event_lock: 64 bits take two loads on this CPU. */
+	struct nv11_disp_stats {
+		u64 vblanks, sync_flips, async_flips, late_flips, forced_flips;
+	} stats;
 };
 #define crtc_to_disp(c) container_of(c, struct nv11_disp, crtc)
 
@@ -260,12 +280,13 @@ static void nv11_vpll_set(struct nv11_device *nv, u32 pll)
 	nv_wr32(nv, NV_PRAMDAC_VPLL1, pll);
 }
 
-/* nouveau_hw_load_state() */
+/* nouveau_hw_load_state(). Takes the I2C route along, so no DDC transfer may run. */
 static void nv11_state_load(struct nv11_disp *d, const struct nv11_mode_regs *r)
 {
 	struct nv11_device *nv = d->nv;
 	int i;
 
+	lockdep_assert_held(&d->route_lock);
 	nv11_own_head0(d);
 	nv11_protect(d, true);
 
@@ -349,34 +370,58 @@ static void nv11_vga_font_check(struct nv11_device *nv)
 }
 
 /* Bind the consoles to vgacon, which repaints them, or to dummycon. */
-static void nv11_console_bind(struct nv11_disp *d, bool vga)
+static void nv11_console_bind(struct nv11_device *nv, bool vga)
 {
 #if IS_ENABLED(CONFIG_VGA_CONSOLE)
-	if (!d->vgacon)
+	if (!nv->vgacon)
 		return;
-	if (vga)
-		nv11_vga_font_check(d->nv);
+	if (vga && nv->vram)
+		nv11_vga_font_check(nv);
 	console_lock();
-	do_take_over_console(vga ? &vga_con : &dummy_con, 0, MAX_NR_CONSOLES - 1, 1);
+	if (con_is_bound(&vga_con) != vga)
+		do_take_over_console(vga ? &vga_con : &dummy_con, 0, MAX_NR_CONSOLES - 1, 1);
 	console_unlock();
 #endif
+}
+
+/* Before the firmware framebuffer is removed, which takes vgacon with it. */
+void nv11_console_probe(struct nv11_device *nv)
+{
+#if IS_ENABLED(CONFIG_VGA_CONSOLE)
+	console_lock();
+	nv->vgacon = nv->pdev == vga_default_device() &&
+		     screen_info_video_type(&screen_info) == VIDEO_TYPE_VGAC &&
+		     con_is_bound(&vga_con);
+	console_unlock();
+#endif
+}
+
+/* For whoever gives up on, or never wanted, the display: text goes on. */
+void nv11_console_restore(struct nv11_device *nv)
+{
+	nv11_console_bind(nv, true);
 }
 
 static void nv11_text_restore(struct nv11_disp *d)
 {
 	if (d->text)
 		return;
+	mutex_lock(&d->route_lock);
 	nv11_state_load(d, &d->bios);
 	d->text = true;
-	nv11_console_bind(d, true);
+	mutex_unlock(&d->route_lock);
+	nv11_console_bind(d->nv, true);
 }
 
 /* ---------------------------------------------------------- mode programming */
 
-/* getMNP_single() with the limits above; @khz is the pixel clock. */
-static u32 nv11_vpll_calc(struct nv11_device *nv, u32 khz)
+/*
+ * getMNP_single() with the limits above; @khz is the pixel clock. 0 if nothing
+ * comes within the 0.5 % that VESA allows.
+ */
+static u32 nv11_vpll_calc(const struct nv11_disp *d, u32 khz)
 {
-	u32 ref = nv_rd32(nv, NV_PEXTDEV_BOOT_0) & NV_PEXTDEV_BOOT_0_CRYSTAL_14318 ? 14318 : 13500;
+	const u32 ref = d->crystal_khz;
 	u32 best = 0, best_delta = U32_MAX;
 	u32 p, m, n;
 
@@ -399,16 +444,15 @@ static u32 nv11_vpll_calc(struct nv11_device *nv, u32 khz)
 			}
 		}
 	}
-	return best;
+	return best_delta <= khz / 200 ? best : 0;
 }
 
-static u32 nv11_pll_khz(struct nv11_device *nv, u32 reg)
+static u32 nv11_pll_khz(struct nv11_disp *d, u32 reg)
 {
-	u32 ref = nv_rd32(nv, NV_PEXTDEV_BOOT_0) & NV_PEXTDEV_BOOT_0_CRYSTAL_14318 ? 14318 : 13500;
-	u32 pll = nv_rd32(nv, reg);
+	u32 pll = nv_rd32(d->nv, reg);
 	u32 m = max(pll & 0xff, 1u);
 
-	return (ref * ((pll >> 8) & 0xff) / m) >> ((pll >> 16) & 7);
+	return (d->crystal_khz * ((pll >> 8) & 0xff) / m) >> ((pll >> 16) & 7);
 }
 
 /*
@@ -424,8 +468,8 @@ static void nv11_calc_arb(struct nv11_disp *d, int pclk_khz, int bpp)
 {
 	struct nv11_device *nv = d->nv;
 	const int burst_lat = 80;	/* ns another client may be held up */
-	int mclk = max_t(int, nv11_pll_khz(nv, NV_PRAMDAC_MPLL) / 2, 100000);
-	int nvclk = max_t(int, nv11_pll_khz(nv, NV_PRAMDAC_NVPLL), 100000);
+	int mclk = max_t(int, nv11_pll_khz(d, NV_PRAMDAC_MPLL) / 2, 100000);
+	int nvclk = max_t(int, nv11_pll_khz(d, NV_PRAMDAC_NVPLL), 100000);
 	u32 cfg1 = nv_rd32(nv, NV_PFB_CFG1);
 	int page_miss = max_t(int, ((cfg1 >> 4) & 0xf) + (cfg1 >> 31), 8);
 	int fill = mclk * (nv->vram_width / 8);		/* kB/s */
@@ -523,7 +567,8 @@ static void nv11_mode_calc(struct nv11_disp *d, const struct drm_display_mode *m
 	r->cr[NV_CR_4B] |= 0x80;
 	r->cr[NV_CR_TVOUT_LATENCY] += 4;
 	d->vtotal = m->crtc_vtotal;
-	nv11_calc_arb(d, m->clock, bpp);
+	d->line_us = DIV_ROUND_UP(m->crtc_htotal * 1000, m->crtc_clock);
+	nv11_calc_arb(d, m->crtc_clock, bpp);
 	r->cr[NV_CR_FF] = ilog2(d->burst >> 4);
 	r->cr[NV_CR_FFLWM] = d->lwm >> 3;
 
@@ -535,7 +580,7 @@ static void nv11_mode_calc(struct nv11_disp *d, const struct drm_display_mode *m
 	r->start = start;
 
 	r->cursync = BIT(25);
-	r->vpll = nv11_vpll_calc(d->nv, m->clock);
+	r->vpll = nv11_vpll_calc(d, m->crtc_clock);
 	r->pll_select = (bios->pll_select & ~NV_PRAMDAC_PLL_SELECT_TV) |
 			NV_PRAMDAC_PLL_SELECT_PROG | NV_PRAMDAC_PLL_SELECT_VPLL1;
 	r->sel_clk = bios->sel_clk & ~(5 << 16);
@@ -554,12 +599,16 @@ static void nv11_mode_calc(struct nv11_disp *d, const struct drm_display_mode *m
 	}
 }
 
-/* DPMS off: no picture and no sync pulses. A mode set undoes all of it. */
+/*
+ * DPMS off: the CRTC stops, so no picture, no sync pulses and no more reading from
+ * the framebuffer. A mode set undoes all of it.
+ */
 static void nv11_blank(struct nv11_disp *d)
 {
 	nv11_wr_sr(d, 1, nv11_rd_sr(d, 1) | 0x20);
 	nv11_wr_cr(d, 0x17, nv11_rd_cr(d, 0x17) & ~0x80);
 	nv11_wr_cr(d, NV_CR_RPC1, nv11_rd_cr(d, NV_CR_RPC1) | 0xc0);
+	nv11_rd_cr(d, NV_CR_RPC1);	/* it has arrived when we return */
 }
 
 /* -------------------------------------------------------------------- plane */
@@ -590,8 +639,11 @@ static int nv11_plane_check(struct drm_plane *plane, struct drm_atomic_state *st
 	crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
 	ret = drm_atomic_helper_check_plane_state(new, crtc_state, DRM_PLANE_NO_SCALING,
 						  DRM_PLANE_NO_SCALING, false, true);
-	if (ret || !new->visible)
+	if (ret)
 		return ret;
+	/* There is no way to show nothing but a blank screen. */
+	if (!new->visible)
+		return crtc_state->enable ? -EINVAL : 0;
 	/* START has dword granularity. */
 	return nv11_scanout_start(new) & 3 ? -EINVAL : 0;
 }
@@ -626,16 +678,32 @@ static bool nv11_in_vblank(struct nv11_disp *d)
 	       (raster & NV_PCRTC_RASTER_LINE) + 2 < d->vtotal;
 }
 
+/*
+ * The new START is written, or no longer matters: tell the client and drop the
+ * vblank reference. Caller holds event_lock and has seen flip_pending.
+ */
+static void nv11_flip_finish(struct nv11_disp *d)
+{
+	lockdep_assert_held(&d->nv->drm.event_lock);
+
+	d->flip_pending = false;
+	if (d->flip_event)
+		drm_crtc_send_vblank_event(&d->crtc, d->flip_event);
+	d->flip_event = NULL;
+	d->flip_commit = NULL;
+	drm_crtc_vblank_put(&d->crtc);
+}
+
 /* PCRTC interrupt, already acknowledged. */
 void nv11_disp_vblank(struct nv11_device *nv)
 {
 	struct nv11_disp *d = nv->disp;
 	unsigned long flags;
 
-	d->vblanks++;
 	drm_crtc_handle_vblank(&d->crtc);
 
 	spin_lock_irqsave(&nv->drm.event_lock, flags);
+	d->stats.vblanks++;
 	if (d->flip_pending) {
 		/*
 		 * START takes effect on the next line. If something kept
@@ -644,44 +712,118 @@ void nv11_disp_vblank(struct nv11_device *nv)
 		 */
 		if (nv11_in_vblank(d)) {
 			nv_wr32(nv, NV_PCRTC_START, d->flip_start);
-			d->flip_pending = false;
-			d->sync_flips++;
-			if (d->flip_event)
-				drm_crtc_send_vblank_event(&d->crtc, d->flip_event);
-			d->flip_event = NULL;
-			drm_crtc_vblank_put(&d->crtc);
+			d->stats.sync_flips++;
+			nv11_flip_finish(d);
 		} else {
-			d->late_flips++;
+			d->stats.late_flips++;
 		}
 	}
 	spin_unlock_irqrestore(&nv->drm.event_lock, flags);
 }
 
-static enum drm_mode_status nv11_crtc_mode_valid(struct drm_crtc *crtc,
-						 const struct drm_display_mode *m)
+/*
+ * The vblank interrupt never came, or always too late. Flip by hand, and only
+ * report it once the CRTC has left the old buffer: its memory may be reused
+ * right after. A CRTC that stands still never does, so switch it off then; the
+ * next mode set starts it again. If @commit's own flip got done at the last
+ * moment, the one that is pending now belongs to its successor: hands off.
+ */
+static void nv11_flip_force(struct nv11_disp *d, const struct drm_crtc_commit *commit)
 {
+	struct nv11_device *nv = d->nv;
+	bool forced = false, moves = true;
+	u32 line;
+
+	spin_lock_irq(&nv->drm.event_lock);
+	if (d->flip_pending && d->flip_commit == commit) {
+		nv_wr32(nv, NV_PCRTC_START, d->flip_start);
+		line = nv_rd32(nv, NV_PCRTC_RASTER) & NV_PCRTC_RASTER_LINE;
+		/* START counts from the next line. Two have begun within two line
+		 * times, 32 us each at 640x480; the third is for safety. */
+		moves = nv_poll(3 * d->line_us,
+				((nv_rd32(nv, NV_PCRTC_RASTER) & NV_PCRTC_RASTER_LINE) +
+				 d->vtotal - line) % d->vtotal >= 2);
+		if (!moves)
+			nv11_blank(d);
+		d->stats.forced_flips++;
+		nv11_flip_finish(d);
+		forced = true;
+	}
+	spin_unlock_irq(&nv->drm.event_lock);
+	if (forced)
+		drm_err_ratelimited(&nv->drm, "no vblank for %u ms, %s\n", NV11_FLIP_TIMEOUT_MS,
+				    moves ? "flipped without it" :
+				    "the CRTC stands still, switched it off");
+}
+
+/*
+ * What the registers can hold, given the crtc_* timings that go into them. Clients
+ * may ask at any time, even after shutdown, so this never looks at the card.
+ */
+static enum drm_mode_status nv11_timings_valid(const struct nv11_disp *d,
+					       const struct drm_display_mode *m)
+{
+	if (READ_ONCE(d->nv->dying))
+		return MODE_ERROR;
 	if (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN | DRM_MODE_FLAG_DBLCLK))
 		return MODE_NO_INTERLACE;
-	if (m->clock > NV11_MAX_PCLK_KHZ)
+	if (m->vscan > 1)
+		return MODE_NO_VSCAN;	/* nv11_mode_calc() repeats no lines */
+	if (m->crtc_clock > NV11_MAX_PCLK_KHZ)
 		return MODE_CLOCK_HIGH;
-	if (m->clock < (NV11_VCO_MIN_KHZ >> 4))
+	if (m->crtc_clock < (NV11_VCO_MIN_KHZ >> 4))
 		return MODE_CLOCK_LOW;
-	if ((m->hdisplay & 7) || m->htotal > 4096 || m->hdisplay < 320)
+
+	/* The horizontal unit is 8 pixels; sync moves to a multiple of it. */
+	if ((m->crtc_hdisplay & 7) || m->crtc_hdisplay < 320 || m->crtc_htotal > 4096)
 		return MODE_H_ILLEGAL;
-	if (m->vtotal > 2048 || m->vdisplay < 200)
+	if (m->crtc_hsync_start < m->crtc_hdisplay || m->crtc_hsync_end > m->crtc_htotal ||
+	    m->crtc_htotal / 8 < m->crtc_hdisplay / 8 + 5)
+		return MODE_H_ILLEGAL;
+	if (m->crtc_hsync_end / 8 <= m->crtc_hsync_start / 8 ||
+	    m->crtc_hsync_end / 8 - m->crtc_hsync_start / 8 > 31)
+		return MODE_HSYNC_WIDE;		/* 5 bits */
+	if (m->crtc_htotal / 8 - m->crtc_hdisplay / 8 > 127)
+		return MODE_HBLANK_WIDE;	/* 7 bits */
+
+	if (m->crtc_vdisplay < 200 || m->crtc_vtotal > 2048)
 		return MODE_V_ILLEGAL;
-	return MODE_OK;
+	if (m->crtc_vsync_start < m->crtc_vdisplay || m->crtc_vsync_end > m->crtc_vtotal ||
+	    m->crtc_vtotal < m->crtc_vdisplay + 2)
+		return MODE_V_ILLEGAL;
+	if (m->crtc_vsync_end <= m->crtc_vsync_start ||
+	    m->crtc_vsync_end - m->crtc_vsync_start > 15)
+		return MODE_VSYNC_WIDE;		/* 4 bits */
+	if (m->crtc_vtotal - m->crtc_vdisplay > 255)
+		return MODE_VBLANK_WIDE;	/* 8 bits */
+
+	return nv11_vpll_calc(d, m->crtc_clock) ? MODE_OK : MODE_CLOCK_RANGE;
+}
+
+static enum drm_mode_status nv11_crtc_mode_valid(struct drm_crtc *crtc,
+						 const struct drm_display_mode *mode)
+{
+	struct drm_display_mode m;
+
+	/* Modes on a probe list do not have their crtc_* fields yet. */
+	drm_mode_init(&m, mode);
+	drm_mode_set_crtcinfo(&m, 0);
+	return nv11_timings_valid(crtc_to_disp(crtc), &m);
 }
 
 static int nv11_crtc_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
 	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
+	struct nv11_disp *d = crtc_to_disp(crtc);
 
 	if (!new->enable)
 		return 0;
-	if (crtc_to_disp(crtc)->dead)
+	if (READ_ONCE(d->nv->dying))
 		return -ENODEV;
-	/* There is no way to show nothing but a blank screen. */
+	/* The adjusted mode is what nv11_mode_calc() programs. */
+	if (drm_atomic_crtc_needs_modeset(new) &&
+	    nv11_timings_valid(d, &new->adjusted_mode) != MODE_OK)
+		return -EINVAL;
 	return drm_atomic_helper_check_crtc_primary_plane(new);
 }
 
@@ -697,8 +839,7 @@ static void nv11_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *sta
 		return;
 
 	if (d->text) {
-		nv11_console_bind(d, false);
-		d->text = false;
+		nv11_console_bind(d->nv, false);
 		if (d->bios.fp_tg & NV_PRAMDAC_FP_TG_ON) {
 			/* nv04_dfp_disable(): the VGA timing takes over again. */
 			nv_wr32(d->nv, NV_PRAMDAC_FP_TG_CONTROL, NV_PRAMDAC_FP_TG_OFF);
@@ -707,7 +848,10 @@ static void nv11_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *sta
 	}
 
 	nv11_mode_calc(d, m, plane->fb, nv11_scanout_start(plane));
+	mutex_lock(&d->route_lock);
 	nv11_state_load(d, &d->mode);
+	d->text = false;
+	mutex_unlock(&d->route_lock);
 	drm_dbg_kms(&d->nv->drm, "mode " DRM_MODE_FMT " vpll %08x burst %u lwm %u\n",
 		    DRM_MODE_ARG(m), d->mode.vpll, d->burst, d->lwm);
 	drm_crtc_vblank_on(crtc);
@@ -718,19 +862,16 @@ static void nv11_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *st
 	struct nv11_disp *d = crtc_to_disp(crtc);
 	struct drm_device *drm = crtc->dev;
 
-	/* Only still there if the interrupt never came. */
+	nv11_blank(d);
+
+	/* Only still there if the interrupt never came. Its old buffer may be
+	 * reused after this, and nothing reads it any more. */
 	spin_lock_irq(&drm->event_lock);
-	if (d->flip_pending) {
-		d->flip_pending = false;
-		if (d->flip_event)
-			drm_crtc_send_vblank_event(crtc, d->flip_event);
-		d->flip_event = NULL;
-		drm_crtc_vblank_put(crtc);
-	}
+	if (d->flip_pending)
+		nv11_flip_finish(d);
 	spin_unlock_irq(&drm->event_lock);
 
 	drm_crtc_vblank_off(crtc);
-	nv11_blank(d);
 
 	spin_lock_irq(&drm->event_lock);
 	if (crtc->state->event && !crtc->state->active) {
@@ -746,27 +887,35 @@ static void nv11_crtc_flush(struct drm_crtc *crtc, struct drm_atomic_state *stat
 	struct drm_crtc_state *crtc_state = crtc->state;
 	struct drm_plane_state *plane = drm_atomic_get_new_plane_state(state, d->plane);
 	bool now = drm_atomic_crtc_needs_modeset(crtc_state) || crtc_state->async_flip || !plane;
+	bool vblank = !WARN_ON(drm_crtc_vblank_get(crtc));
 
-	if (WARN_ON(drm_crtc_vblank_get(crtc)))
-		now = true;	/* no interrupt will come, but the put below is due */
+	if (!vblank)
+		now = true;	/* no interrupt will come */
 
 	spin_lock_irq(&crtc->dev->event_lock);
+	/*
+	 * Commits wait for the flip before them, so this takes two failures in a
+	 * row. The older flip never reached the screen and never will.
+	 */
+	if (WARN_ON_ONCE(d->flip_pending))
+		nv11_flip_finish(d);
 	if (now) {
 		if (plane && plane->fb)
 			nv_wr32(d->nv, NV_PCRTC_START, nv11_scanout_start(plane));
 		if (crtc_state->async_flip)
-			d->async_flips++;
+			d->stats.async_flips++;
 		if (crtc_state->event)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
 	} else {
 		d->flip_start = nv11_scanout_start(plane);
 		d->flip_event = crtc_state->event;
+		d->flip_commit = state->crtcs[drm_crtc_index(crtc)].commit;
 		d->flip_pending = true;
 	}
 	crtc_state->event = NULL;
 	spin_unlock_irq(&crtc->dev->event_lock);
 
-	if (now)
+	if (now && vblank)
 		drm_crtc_vblank_put(crtc);
 }
 
@@ -781,6 +930,11 @@ static const struct drm_crtc_helper_funcs nv11_crtc_helper = {
 static int nv11_vblank_enable(struct drm_crtc *crtc)
 {
 	struct nv11_device *nv = to_nv11(crtc->dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&nv->hw_lock, flags);
+	nv->irq_masked &= ~NV_PMC_INTR_PCRTC0;	/* a new start, if it was stuck */
+	spin_unlock_irqrestore(&nv->hw_lock, flags);
 
 	nv_wr32(nv, NV_PCRTC_INTR_0(0), NV_PCRTC_INTR_VBLANK);
 	nv_wr32(nv, NV_PCRTC_INTR_EN_0(0), NV_PCRTC_INTR_VBLANK);
@@ -832,13 +986,33 @@ static int nv11_ddc_getsda(void *data)
 	return !!(nv11_rd_cr(data, NV_CR_DDC_SENSE) & 0x08);
 }
 
-/* The port only answers while head 0 has it selected; text mode does not. */
+/*
+ * The port only answers while head 0 has it selected; text mode does not, and
+ * gets its setting back. Mode changes and shutdown wait from pre to post, some
+ * 30 ms for an EDID block, so neither can find the route changed under it.
+ */
 static int nv11_ddc_pre_xfer(struct i2c_adapter *adap)
 {
 	struct nv11_disp *d = container_of(adap, struct nv11_disp, ddc);
+	int idx;
 
-	nv_mask(d->nv, NV_PCRTC_ENGINE_CTRL, 0, NV_PCRTC_ENGINE_CTRL_I2C);
+	if (!nv11_hw_enter(d->nv, &idx))
+		return -ENODEV;
+	mutex_lock(&d->route_lock);
+	d->ddc_idx = idx;
+	d->ddc_route = nv_mask(d->nv, NV_PCRTC_ENGINE_CTRL, NV_PCRTC_ENGINE_CTRL_I2C,
+			       NV_PCRTC_ENGINE_CTRL_I2C) & NV_PCRTC_ENGINE_CTRL_I2C;
 	return 0;
+}
+
+static void nv11_ddc_post_xfer(struct i2c_adapter *adap)
+{
+	struct nv11_disp *d = container_of(adap, struct nv11_disp, ddc);
+	int idx = d->ddc_idx;
+
+	nv_mask(d->nv, NV_PCRTC_ENGINE_CTRL, NV_PCRTC_ENGINE_CTRL_I2C, d->ddc_route);
+	mutex_unlock(&d->route_lock);
+	nv11_hw_exit(d->nv, idx);
 }
 
 static void nv11_ddc_fini(void *data)
@@ -857,6 +1031,7 @@ static int nv11_ddc_init(struct nv11_disp *d)
 	d->ddc_bits.getsda = nv11_ddc_getsda;
 	d->ddc_bits.getscl = nv11_ddc_getscl;
 	d->ddc_bits.pre_xfer = nv11_ddc_pre_xfer;
+	d->ddc_bits.post_xfer = nv11_ddc_post_xfer;
 	d->ddc_bits.udelay = 10;
 	d->ddc_bits.timeout = msecs_to_jiffies(3);
 
@@ -971,6 +1146,24 @@ static int nv11_atomic_check(struct drm_device *drm, struct drm_atomic_state *st
 	return drm_atomic_helper_check(drm, state);
 }
 
+/*
+ * Until the flip is done, the CRTC reads the old framebuffer, and the cleanup
+ * that follows drops its last reference. The helper only waits and complains;
+ * a flip that got lost has to be brought to its end first.
+ *
+ * After hw_done the next commit may free the CRTC state, so do not look there. The
+ * reference in @state lasts as long as @state.
+ */
+static void nv11_wait_for_flip(struct nv11_disp *d, struct drm_atomic_state *state)
+{
+	struct drm_crtc_commit *commit = state->crtcs[drm_crtc_index(&d->crtc)].commit;
+
+	if (commit && !wait_for_completion_timeout(&commit->flip_done,
+						   msecs_to_jiffies(NV11_FLIP_TIMEOUT_MS)))
+		nv11_flip_force(d, commit);
+	drm_atomic_helper_wait_for_flip_done(&d->nv->drm, state);
+}
+
 static void nv11_commit_tail(struct drm_atomic_state *state)
 {
 	struct drm_device *drm = state->dev;
@@ -986,7 +1179,7 @@ static void nv11_commit_tail(struct drm_atomic_state *state)
 	if (!d->crtc.state->enable)
 		nv11_text_restore(d);
 	drm_atomic_helper_commit_hw_done(state);
-	drm_atomic_helper_wait_for_flip_done(drm, state);
+	nv11_wait_for_flip(d, state);
 	drm_atomic_helper_cleanup_planes(drm, state);
 }
 
@@ -1064,6 +1257,7 @@ int nv11_disp_init(struct nv11_device *nv)
 
 	if (nv->chipset != 0x11 || !nv11_modeset) {
 		drm->driver_features &= ~(DRIVER_MODESET | DRIVER_ATOMIC);
+		nv11_console_restore(nv);
 		return 0;
 	}
 
@@ -1072,6 +1266,11 @@ int nv11_disp_init(struct nv11_device *nv)
 		return -ENOMEM;
 	d->nv = nv;
 	spin_lock_init(&d->cr_lock);
+	ret = drmm_mutex_init(drm, &d->route_lock);
+	if (ret)
+		return ret;
+	d->crystal_khz = nv_rd32(nv, NV_PEXTDEV_BOOT_0) & NV_PEXTDEV_BOOT_0_CRYSTAL_14318 ?
+			 14318 : 13500;
 
 	/* While locked, the extended registers read as zero. */
 	d->cr_lock_state = nv11_rd_cr(d, NV_CR_LOCK);
@@ -1080,11 +1279,7 @@ int nv11_disp_init(struct nv11_device *nv)
 	nv11_state_save(d, &d->bios);
 	d->saved = true;
 	d->text = true;
-#if IS_ENABLED(CONFIG_VGA_CONSOLE)
-	d->vgacon = nv->pdev == vga_default_device() &&
-		    screen_info_video_type(&screen_info) == VIDEO_TYPE_VGAC &&
-		    d->bios.cr[NV_CR_PIXEL] == 0;
-#endif
+	nv->vgacon &= d->bios.cr[NV_CR_PIXEL] == 0;
 	nv->disp = d;
 
 	ret = nv11_kms_init(d);
@@ -1094,9 +1289,9 @@ int nv11_disp_init(struct nv11_device *nv)
 	}
 
 	/* Removing the firmware framebuffer has also removed vgacon. */
-	nv11_console_bind(d, true);
+	nv11_console_bind(nv, true);
 	drm_info(drm, "VGA connector on head 0, text mode saved%s\n",
-		 d->vgacon ? "" : ", no VGA console to hand back");
+		 nv->vgacon ? "" : ", no VGA console to hand back");
 	return 0;
 }
 
@@ -1118,14 +1313,14 @@ void nv11_disp_probe(struct nv11_device *nv)
 	mutex_unlock(&drm->mode_config.mutex);
 }
 
-/* Back to the state the BIOS left; called with the engines still running. */
+/* Back to the state the BIOS left. Rendering has ended, and no client gets in. */
 void nv11_disp_fini(struct nv11_device *nv)
 {
 	struct nv11_disp *d = nv->disp;
 
 	if (!d || !d->saved || d->dead)
 		return;
-	WRITE_ONCE(d->dead, true);
+	d->dead = true;
 
 	if (nv->drm.mode_config.funcs && d->crtc.state)
 		drm_atomic_helper_shutdown(&nv->drm);
@@ -1133,7 +1328,6 @@ void nv11_disp_fini(struct nv11_device *nv)
 	nv_wr32(nv, NV_PCRTC_INTR_0(0), NV_PCRTC_INTR_VBLANK);
 
 	nv11_text_restore(d);		/* if the shutdown commit failed */
-	nv_wr32(nv, NV_PCRTC_ENGINE_CTRL, d->bios.engine_ctrl);
 	if (d->cr_lock_state == 0)
 		nv11_wr_cr(d, NV_CR_LOCK, NV_CR_LOCK_LOCK);
 }
@@ -1142,6 +1336,11 @@ void nv11_disp_show(struct nv11_device *nv, struct seq_file *m)
 {
 	struct nv11_disp *d = nv->disp;
 	struct drm_crtc *crtc = &d->crtc;
+	struct nv11_disp_stats stats;
+
+	spin_lock_irq(&nv->drm.event_lock);
+	stats = d->stats;
+	spin_unlock_irq(&nv->drm.event_lock);
 
 	drm_modeset_lock(&crtc->mutex, NULL);
 	if (crtc->state->active) {
@@ -1157,6 +1356,7 @@ void nv11_disp_show(struct nv11_device *nv, struct seq_file *m)
 	drm_modeset_unlock(&crtc->mutex);
 	seq_printf(m, "scanout:    start %08x raster %08x\n", nv_rd32(nv, NV_PCRTC_START),
 		   nv_rd32(nv, NV_PCRTC_RASTER));
-	seq_printf(m, "vblank:     %llu irqs, flips %llu sync %llu async %llu late\n", d->vblanks,
-		   d->sync_flips, d->async_flips, d->late_flips);
+	seq_printf(m, "vblank:     %llu irqs, flips %llu sync %llu async %llu late %llu forced\n",
+		   stats.vblanks, stats.sync_flips, stats.async_flips, stats.late_flips,
+		   stats.forced_flips);
 }

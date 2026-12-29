@@ -2,75 +2,59 @@ P3MARK 2001 // NV11 CELSIUS
 
 backend      sw (reference, strict NV11 vertex weighting)
 mode         640x480x32 Z24S8, 1 frame per scene, overlay on
-validation   92 pushbuffers checked, 0 errors or warnings
+validation   64 pushbuffers checked, 0 errors or warnings
 
 scene                           tris   verts  draws passes lights  push KB  AGP KB  heap  cpu ms  est. fps  est. bus@60  limit   ref ms
-1 CELSIUS WATER TEMPLE        100700   89626     32      8      8    321.3   225.9     0    0.28      40.6         55%  T&L      281.1
-2 DOT3 RELIC CHAMBER          123984  115016    137     17      7    395.8   466.4     0    0.64      26.7        142%  memory   878.1
-3 TUALATIN CHROME & GEOMETRY   90402   61892     51      8      8    323.1    16.1     0    0.14      56.0         33%  T&L      193.3
-4 HYPERION PORTAL FLYTHROUGH   72436   75492    176      9      9    229.0   396.6     0    0.27      44.4         84%  memory   595.9
+1 CELSIUS WATER TEMPLE         54800   50496     73      7      8    168.2   194.4     0    0.27      59.3         67%  memory   170.0
+2 DOT3 RELIC CHAMBER           38777   34056     54      6      7    119.9   179.5     0    0.31      44.8        116%  memory   453.8
+3 TUALATIN CHROME & GEOMETRY   41804   25046     66      7      8    136.1    12.4     0    0.09      66.2         50%  memory   122.0
+4 HYPERION PORTAL FLYTHROUGH   27972   30778    188      8      9    121.7   163.0     0    0.21      52.1         93%  memory   443.3
 
-P3Mark score: 4052 (estimated)
+P3Mark score: 5502 (estimated)
 
 Counts are for the first frame without the overlay. verts: misses of a simulated
 16-entry vertex cache. AGP: streamed vertices, without the pushbuffer. heap: malloc,
 calloc and realloc calls during all counted frames. cpu: building the frame on this
 machine, submitting and rasterising excluded.
 
-Estimated numbers come from a cost model of a GeForce2 MX with 64-bit DDR memory
-(2.66 GB/s at 65 % efficiency), 350 Mpixel/s, 20 Mvertex/s falling with the lights
-of each draw, and AGP 4x at 60 %. The slowest of the four sets the time of a pass;
-passes add up. Pixels are those the reference rasteriser wrote. Fragments that fail
-the depth or alpha test still cost fill rate and depth or texture reads on the card,
-but are not counted, nor is CPU time: treat the results as upper bounds until the
-demo has run on the real one.
+Estimated numbers come from a cost model fitted to a GeForce2 MX400: 1.6 GB/s of memory
+traffic or 364 Mfragment/s (187 blended at 32 bpp), whichever is slower, plus 36 ns per
+vertex and what its lights cost or 45 ns of setup per triangle, and at least 683 MB/s
+worth of AGP transfers. It meets the measured time of a pass to about 14 % (rms). CPU
+time is not included.
 
-CELSIUS WATER TEMPLE           pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
-  water mask                   126216      16      0     1.2     0.0    0.00    2.46    2.96   1.81 memory
-  mirrored temple              253261   40309      8   139.4     0.1    1.19    0.00    4.61   9.00 T&L
-  mirrored fire                 46373     560      0     1.0    13.1    0.00    1.36    2.10   1.29 memory
-  temple                       403288   40309      8   139.5     0.1    1.19    0.58    7.21   9.00 T&L
-  submerged floor               77985     744      0     4.2     0.0    0.02    0.00    1.01   0.62 memory
-  caustics                      77985     744      0     4.3     0.0    0.01    0.00    1.57   0.96 memory
-  water surface                 86073    6384      0    30.7   199.5    0.00    0.00    2.15   1.32 memory
-  fire and glow                 62842     560      0     1.0    13.1    0.00    0.00    1.01   0.62 memory
+CELSIUS WATER TEMPLE           fragm.   pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
+  mirrored temple               98872    73476   15138      4    49.6     0.1    0.41    0.17    1.72   2.77 T&L
+  mirrored fire                 36304    11808     560      0     1.0    13.1    0.00    0.00    0.38   0.27 memory
+  temple                       465033   398990   27502      4    86.9     0.1    0.81    1.81    8.37   8.41 memory
+  submerged floor               78962    77987     680      0     3.3     0.0    0.02    0.00    1.01   0.71 memory
+  caustics                      78962    77987     680      0     3.4     0.0    0.01    0.00    1.58   1.07 memory
+  water surface                143484    86065    5376      0    23.2   168.0    0.00    0.00    2.90   2.46 memory
+  fire and glow                169437    62885     560      0     1.0    13.1    0.00    0.00    1.86   1.19 memory
 
-DOT3 RELIC CHAMBER             pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
-  ambient + 4 T&L accents      492550   10365      4    37.6   462.2    0.41    2.93   11.47   7.02 memory
-  amber: shadow volumes        135117    1300      0     4.8     0.0    0.02    0.00    1.10   0.67 memory
-  amber: falloff               240034    8755      0    28.8     0.0    0.11    0.00    2.51   1.53 memory
-  amber: N.L                   240034    8755      0    29.3     0.0    0.25    0.00    5.05   3.09 memory
-  amber: albedo                240034    8755      0    29.2     0.0    0.18    0.00    3.22   1.97 memory
-  amber: gloss                 240034    8755      0    29.3     0.0    0.28    0.00    5.08   3.11 memory
-  cyan: shadow volumes         121846    1360      0     5.0     0.0    0.02    2.46    3.45   2.11 memory
-  cyan: falloff                234054    8330      0    27.0     0.0    0.10    0.00    2.44   1.49 memory
-  cyan: N.L                    234054    8330      0    27.4     0.0    0.23    0.00    4.91   3.01 memory
-  cyan: albedo                 234054    8330      0    27.4     0.0    0.17    0.00    3.14   1.92 memory
-  cyan: gloss                  234054    8330      0    27.4     0.0    0.27    0.00    4.95   3.03 memory
-  crimson: shadow volumes      399704    1488      0     5.2     0.0    0.02    2.00    5.23   3.20 memory
-  crimson: falloff             115569    7684      0    27.0     0.0    0.09    0.00    1.25   0.76 memory
-  crimson: N.L                 115569    7684      0    27.4     0.0    0.22    0.00    2.53   1.55 memory
-  crimson: albedo              115569    7684      0    27.4     0.0    0.15    0.00    1.62   0.99 memory
-  crimson: gloss               115569    7684      0    27.4     0.0    0.25    0.00    2.56   1.56 memory
-  runes, orbs, glows            50144    1427      0     8.3     4.2    0.02    0.00    0.77   0.47 memory
+DOT3 RELIC CHAMBER             fragm.   pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
+  ambient, 4 accents           513663   340008    9838      4    32.2     0.0    0.24    2.46    7.83   5.77 memory
+  shadow volumes, 3 lights    1233809   538660     653      0     8.6     0.0    0.01    0.00    7.10   4.55 memory
+  amber light                  442518   215043    7925      0    26.1   175.2    0.29    0.18    6.04   4.41 memory
+  cyan light                   441810   206453    7540      0    23.2     0.0    0.27    0.00    5.77   4.20 memory
+  crimson light                297595    54020    6848      0    22.9     0.0    0.25    0.00    3.27   2.63 memory
+  runes, orbs, glows           120815    50145    1252      0     6.8     4.2    0.02    0.00    1.02   0.77 memory
 
-TUALATIN CHROME & GEOMETRY     pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
-  studio                       307200      24      0     1.2    12.7    0.00    1.24    2.78   1.70 memory
-  floor mask                   136114    4275      0    21.1     0.0    0.05    0.00    0.60   0.39 fill
-  mirrored scene               161835   26597      8   138.6     0.0    0.56    0.00    3.31   6.47 T&L
-  mirrored halos                14843      72      0     0.9     1.7    0.00    0.00    0.24   0.15 memory
-  polished floor               136114    4275      8    21.8     0.0    0.14    0.00    2.41   1.47 memory
-  contact shadow                40091       4      0     0.6     0.0    0.00    0.00    0.64   0.39 memory
-  chrome, 8 T&L lights          79022   26573      8   138.0     0.0    0.56    0.00    1.90   6.47 T&L
-  halos                         82626      72      0     0.9     1.7    0.00    0.00    1.32   0.81 memory
+TUALATIN CHROME & GEOMETRY     fragm.   pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
+  studio                       171520   171520      24      0     1.2     9.0    0.00    1.24    2.10   1.31 memory
+  mirrored scene               170814   161774    6772      4    38.3     0.0    0.14    0.00    2.97   3.20 memory
+  mirrored halos                51110    14885      72      0     0.9     1.7    0.00    0.00    0.53   0.33 memory
+  polished floor               136118   136118    1088      6     8.9     0.0    0.03    0.00    2.31   1.60 memory
+  contact shadow                77879    40091       4      0     0.6     0.0    0.00    0.00    0.94   0.59 memory
+  chrome                       109132    77818   17014      8    85.2     0.0    0.36    0.00    1.97   6.51 T&L
+  halos                        229574    82641      72      0     0.9     1.7    0.00    0.00    2.50   1.56 memory
 
-HYPERION PORTAL FLYTHROUGH     pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
-  mirrored nave                173007   16478      6    65.6     8.7    0.38    1.24    3.87   3.02 T&L
-  mirrored glow                 93103    8948      0     5.3   194.0    0.01    0.00    1.50   0.92 memory
-  nave, 6 T&L lights           440777   15578      6    52.4     0.0    0.36    0.00    6.09   3.73 memory
-  polished floor                79939    2848      5    14.8     0.0    0.09    0.00    1.43   0.87 memory
-  rose window 1                132705    7168      1    23.8     0.0    0.20    0.00    2.46   1.50 memory
-  rose window 2                132705    7168      1    23.7     0.0    0.20    0.00    2.46   1.50 memory
-  portal projection            132705    7168      1    23.7     0.0    0.20    0.00    2.46   1.50 memory
-  crystal shards                20845     900      5    12.2     0.0    0.02    0.00    0.43   0.27 memory
-  vortex, ribbons, halos       937271    9236      0     7.6   194.0    0.02    0.00   15.02   9.19 memory
+HYPERION PORTAL FLYTHROUGH     fragm.   pixels   verts lights push KB  AGP KB  vtx MB blit MB  bus MB     ms
+  mirrored nave                185432   166175    6223      3    36.6     0.0    0.12    1.23    3.61   3.11 memory
+  mirrored glow                197802    80375    2420      0     5.2    41.0    0.01    0.00    2.24   1.52 memory
+  nave                         474359   440707   10963      4    45.2     4.6    0.26    0.00    6.17   5.60 memory
+  polished floor                82986    79936     935      3     6.5     0.0    0.03    0.00    1.38   1.02 memory
+  rose window 1                153711    33578    1916      1     6.2     0.0    0.05    0.00    1.71   1.31 memory
+  rose window 2                 37986     7505    1625      1     5.5     0.0    0.05    0.00    0.45   0.49 memory
+  crystal shards                21145    20845     900      2     9.0     0.0    0.02    0.00    0.44   0.40 memory
+  vortex, ribbons, halos       740916   348229    5796      0     7.5   117.5    0.02    0.00    8.73   5.73 memory

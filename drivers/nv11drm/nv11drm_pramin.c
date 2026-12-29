@@ -51,6 +51,7 @@ static u32 nv11_ramht_hash(u32 chid, u32 handle)
 	return hash ^ (chid << (NV_RAMHT_BITS - 4));
 }
 
+/* Returns the slot, for nv11_ramht_remove(), or an error. */
 int nv11_ramht_insert(struct nv11_device *nv, u32 chid, u32 handle, u32 engine, u32 inst)
 {
 	u32 context = NV_RAMHT_CTX_VALID | chid << NV_RAMHT_CTX_CHID_SHIFT |
@@ -65,26 +66,19 @@ int nv11_ramht_insert(struct nv11_device *nv, u32 chid, u32 handle, u32 engine, 
 		if (!(nv_ri32(nv, entry + 4) & NV_RAMHT_CTX_VALID)) {
 			nv_wi32(nv, entry + 0, handle);
 			nv_wi32(nv, entry + 4, context);
-			return 0;
+			return slot;
 		}
 		slot = (slot + 1) & (BIT(NV_RAMHT_BITS) - 1);
 	}
 	return -ENOSPC;
 }
 
-void nv11_ramht_remove_channel(struct nv11_device *nv, u32 chid)
+void nv11_ramht_remove(struct nv11_device *nv, u32 slot)
 {
-	u32 entry;
+	u32 entry = NV_RAMHT_BASE + slot * 8;
 
-	for (entry = NV_RAMHT_BASE; entry < NV_RAMHT_BASE + NV_RAMHT_SIZE; entry += 8) {
-		u32 context = nv_ri32(nv, entry + 4);
-
-		if ((context & NV_RAMHT_CTX_VALID) &&
-		    ((context >> NV_RAMHT_CTX_CHID_SHIFT) & NV10_PFIFO_CHID_MASK) == chid) {
-			nv_wi32(nv, entry + 4, 0);
-			nv_wi32(nv, entry + 0, 0);
-		}
-	}
+	nv_wi32(nv, entry + 4, 0);
+	nv_wi32(nv, entry + 0, 0);
 }
 
 /* ------------------------------------------------------------ DMA objects */

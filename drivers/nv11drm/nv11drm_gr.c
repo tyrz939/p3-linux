@@ -7,7 +7,9 @@
  * There is no hardware context switching on Celsius. PGRAPH raises
  * CONTEXT_SWITCH when a method arrives from a channel it does not hold, and
  * the CPU then loads 319 registers plus the indirect T&L "pipe" state.
- * With one channel only the initial load is ever needed. State is never saved,
+ * With one channel only the initial load is ever needed, and channel creation
+ * does it up front, in process context: it takes 1000 register writes and waits
+ * that have no place in an interrupt handler. State is never saved,
  * so nouveau's DMA_VTXBUF FIFO injection (method 0x018c, hidden state that MMIO
  * cannot restore) is not needed either: nouveau skips it too for a context
  * whose GLOBALSTATE1 instance is still zero. Multi-client support must add both.
@@ -170,12 +172,13 @@ static void nv11_pipe_fill(struct nv11_device *nv, u32 value, unsigned int count
 }
 
 /* nv10_gr_load_pipe() with the state of nv10_gr_create_pipe(). */
-static void nv11_gr_load_pipe(struct nv11_device *nv)
+static bool nv11_gr_load_pipe(struct nv11_device *nv)
 {
 	u32 xfmode0, xfmode1;
 	unsigned int i;
 
-	nv11_gr_idle(nv, NV11_ATOMIC_IDLE_US);
+	if (!nv11_gr_idle(nv, NV11_IDLE_US))
+		return false;
 
 	/* Put the transform engine into a known mode to load bank 0x0200. */
 	xfmode0 = nv_rd32(nv, NV_PGRAPH_XFMODE0);
@@ -194,19 +197,28 @@ static void nv11_gr_load_pipe(struct nv11_device *nv)
 	nv11_pipe_fill(nv, 0x00000008, 1);
 
 	nv11_pipe_upload(nv, &nv11_pipe_bank_0200);
-	nv11_gr_idle(nv, NV11_ATOMIC_IDLE_US);
+	if (!nv11_gr_idle(nv, NV11_IDLE_US))
+		return false;
 
 	nv_wr32(nv, NV_PGRAPH_XFMODE0, xfmode0);
 	nv_wr32(nv, NV_PGRAPH_XFMODE1, xfmode1);
 	for (i = 0; i < ARRAY_SIZE(nv11_pipe_banks); i++)
 		nv11_pipe_upload(nv, &nv11_pipe_banks[i]);
-	nv11_gr_idle(nv, NV11_ATOMIC_IDLE_US);
+	return nv11_gr_idle(nv, NV11_IDLE_US);
 }
 
-/* nv10_gr_load_context() for a channel that has never run. */
-static void nv11_gr_load_context(struct nv11_device *nv, u32 chid)
+/*
+ * nv10_gr_load_context() for a channel that has never run. Process context,
+ * nv->lock held. PGRAPH takes no methods meanwhile, so it cannot interrupt us.
+ * False if it would not go idle; only an engine reset helps then.
+ */
+bool nv11_gr_load_context(struct nv11_device *nv, u32 chid)
 {
 	unsigned int i, n;
+
+	nv_mask(nv, NV_PGRAPH_FIFO, NV_PGRAPH_FIFO_ACCESS, 0);
+	if (!nv11_gr_idle(nv, NV11_IDLE_US))
+		return false;
 
 	for (i = 0; i < ARRAY_SIZE(nv11_gr_ctx_ranges); i++) {
 		for (n = 0; n < nv11_gr_ctx_ranges[i].count; n++) {
@@ -216,16 +228,22 @@ static void nv11_gr_load_context(struct nv11_device *nv, u32 chid)
 		}
 	}
 
-	nv11_gr_load_pipe(nv);
+	if (!nv11_gr_load_pipe(nv))
+		return false;
 
 	nv_wr32(nv, NV_PGRAPH_CTX_CONTROL, 0x10010100);
 	nv_mask(nv, NV_PGRAPH_CTX_USER, 0xff000000, chid << 24);
 	nv_mask(nv, NV_PGRAPH_FFINTFC_ST2, 0x30000000, 0x00000000);
+
+	WRITE_ONCE(nv->gr_load, false);
+	nv_mask(nv, NV_PGRAPH_FIFO, NV_PGRAPH_FIFO_ACCESS, NV_PGRAPH_FIFO_ACCESS);
+	return true;
 }
 
 /*
  * Drop the loaded context (the tail of nv10_gr_unload_context()), so that the
- * next client starts from defaults. Caller holds hw_lock with PFIFO stopped.
+ * next client starts from defaults. Caller holds hw_lock with PFIFO stopped and
+ * has either drained the channel or is about to reset the engine.
  */
 void nv11_gr_unload_context(struct nv11_device *nv)
 {
@@ -236,16 +254,19 @@ void nv11_gr_unload_context(struct nv11_device *nv)
 	nv_mask(nv, NV_PGRAPH_FIFO, NV_PGRAPH_FIFO_ACCESS, NV_PGRAPH_FIFO_ACCESS);
 }
 
+/* Hard interrupt: leave PGRAPH stalled and let nv11_fault_work() load it. */
 static void nv11_gr_context_switch(struct nv11_device *nv)
 {
 	u32 chid = (nv_rd32(nv, NV_PGRAPH_TRAPPED_ADDR) >> 20) & NV10_PFIFO_CHID_MASK;
 
-	nv11_gr_idle(nv, NV11_ATOMIC_IDLE_US);
-
-	if (nv->chan.active && nv->chan.chid == chid)
-		nv11_gr_load_context(nv, chid);
-	else
-		drm_err_ratelimited(&nv->drm, "PGRAPH switch to unknown channel %u\n", chid);
+	atomic_inc(&nv->gr_loads);
+	if (!nv->chan.active || nv->chan.stopped || nv->chan.chid != chid) {
+		nv11_fault(nv, NV11_FAULT_GR_CHANNEL, &chid, 1);
+		return;
+	}
+	nv_mask(nv, NV_PGRAPH_FIFO, NV_PGRAPH_FIFO_ACCESS, 0);
+	WRITE_ONCE(nv->gr_load, true);
+	queue_work(system_long_wq, &nv->fault_work);
 }
 
 /* ------------------------------------------------------------------- setup */
@@ -352,33 +373,47 @@ void nv11_gr_intr(struct nv11_device *nv)
 {
 	u32 stat = nv_rd32(nv, NV_PGRAPH_INTR);
 	u32 nsource = nv_rd32(nv, NV_PGRAPH_NSOURCE);
-	u32 nstatus = nv_rd32(nv, NV_PGRAPH_NSTATUS);
-	u32 addr = nv_rd32(nv, NV_PGRAPH_TRAPPED_ADDR);
-	u32 data = nv_rd32(nv, NV_PGRAPH_TRAPPED_DATA);
-	u32 subc = (addr >> 16) & 7;
-	u32 class = nv_rd32(nv, NV_PGRAPH_CTX_CACHE(subc, 0)) & 0xfff;
-	char src[128], sta[64];
 	u32 show = stat & ~NV_PGRAPH_INTR_CONTEXT_SWITCH;
+
+	/* A bare NOTIFY is userspace asking for a wakeup, not an error. */
+	if (show == NV_PGRAPH_INTR_NOTIFY && !(nsource & ~NV_PGRAPH_NSOURCE_NOTIFICATION))
+		show = 0;
+	if (show) {
+		u32 nstatus = nv_rd32(nv, NV_PGRAPH_NSTATUS);
+		u32 addr = nv_rd32(nv, NV_PGRAPH_TRAPPED_ADDR);
+		u32 data = nv_rd32(nv, NV_PGRAPH_TRAPPED_DATA);
+		u32 class = nv_rd32(nv, NV_PGRAPH_CTX_CACHE((addr >> 16) & 7, 0)) & 0xfff;
+		const u32 arg[] = { show, nsource, nstatus, addr, data, class };
+
+		atomic_inc(&nv->gr_errors);
+		nv11_fault(nv, NV11_FAULT_GR, arg, ARRAY_SIZE(arg));
+	}
 
 	if (stat & NV_PGRAPH_INTR_CONTEXT_SWITCH) {
 		nv_wr32(nv, NV_PGRAPH_INTR, NV_PGRAPH_INTR_CONTEXT_SWITCH);
 		nv11_gr_context_switch(nv);
 	}
 
-	/* A bare NOTIFY is userspace asking for a wakeup, not an error. */
-	if (show == NV_PGRAPH_INTR_NOTIFY && !(nsource & ~NV_PGRAPH_NSOURCE_NOTIFICATION))
-		show = 0;
-
 	nv_wr32(nv, NV_PGRAPH_INTR, stat & ~NV_PGRAPH_INTR_CONTEXT_SWITCH);
-	nv_wr32(nv, NV_PGRAPH_FIFO, NV_PGRAPH_FIFO_ACCESS);
+	if (!READ_ONCE(nv->gr_load))
+		nv_wr32(nv, NV_PGRAPH_FIFO, NV_PGRAPH_FIFO_ACCESS);
+}
 
-	if (!show)
+/* Process context. */
+void nv11_gr_report(struct nv11_device *nv, const struct nv11_fault *f)
+{
+	u32 nsource = f->arg[1], nstatus = f->arg[2], addr = f->arg[3];
+	char src[128], sta[64];
+
+	if (f->kind == NV11_FAULT_GR_CHANNEL) {
+		drm_err_ratelimited(&nv->drm, "PGRAPH switch to unknown channel %u\n", f->arg[0]);
 		return;
-
-	atomic_inc(&nv->gr_errors);
+	}
 	drm_err_ratelimited(&nv->drm,
 			    "PGRAPH intr %08x nsource %08x [%s] nstatus %08x [%s] ch %u subc %u class %04x mthd %04x data %08x\n",
-			    show, nsource, nv11_bitnames(src, sizeof(src), nv11_gr_nsource, nsource),
+			    f->arg[0], nsource,
+			    nv11_bitnames(src, sizeof(src), nv11_gr_nsource, nsource),
 			    nstatus, nv11_bitnames(sta, sizeof(sta), nv11_gr_nstatus, nstatus),
-			    (addr >> 20) & NV10_PFIFO_CHID_MASK, subc, class, addr & 0x1ffc, data);
+			    (addr >> 20) & NV10_PFIFO_CHID_MASK, (addr >> 16) & 7, f->arg[5],
+			    addr & 0x1ffc, f->arg[4]);
 }

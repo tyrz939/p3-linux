@@ -54,6 +54,7 @@ struct water {
 	struct prelit marble[2], stone[2];	/* [1]: coarser, for the mirror */
 	struct pm_gmesh grid;	/* indices and tiles only */
 	cel_target *refl_rt;
+	uint32_t refl_w, refl_h;
 	const struct pm_state *st[NUM_WORLD_STATES][2];
 	const struct pm_state *s_floor, *s_caustic, *s_water;
 	_Alignas(16) float gx[COLS];
@@ -703,6 +704,7 @@ static void build_temple(struct pm_app *a, struct water *w)
 	w->bronze = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 
 	pm_mesh_init(&m, 0, 1);
+	m.list = true;	/* facets share no vertices */
 	pm_gem(&m, 0.66f, 1.55f, 1.20f, 0.45f, 6);
 	w->crystal = pm_upload(a, &m, CEL_BUF_VRAM_LOW);
 	pm_mesh_init(&m, 0, 1);
@@ -829,7 +831,9 @@ static void bake_all(struct pm_app *a, struct water *w)
 	cel_state_desc d;
 	int err;
 
-	w->refl_rt = pm_target(a, &(cel_target_desc){ a->w / REFL_X, a->h / REFL_Y,
+	w->refl_w = (a->w / REFL_X + 1) & ~1u;	/* NV11 takes no RECT texture of odd width */
+	w->refl_h = a->h / REFL_Y;
+	w->refl_rt = pm_target(a, &(cel_target_desc){ w->refl_w, w->refl_h,
 		a->bpp == 16 ? CEL_FMT_R5G6B5 : CEL_FMT_X8R8G8B8, a->bpp == 16 ? CEL_FMT_Z16 : CEL_FMT_Z24S8 });
 	err = cel_texture_from_target(w->refl_rt, &refl);
 	pm_keep_tex(a, refl, err);
@@ -1190,8 +1194,8 @@ static void draw_water(struct pm_app *a, struct water *w)
 {
 	struct water_frame f = {
 		.vp = pm_mul(a->proj, a->view), .sun = vnorm(v3(0.055f, 0.13f, -1)),
-		.half_w = (float)(a->w / REFL_X) * 0.5f, .half_h = (float)(a->h / REFL_Y) * 0.5f,
-		.bend_x = (float)a->h * 0.55f / REFL_X, .bend_y = (float)a->h * 1.0f / REFL_Y,
+		.half_w = (float)w->refl_w * 0.5f, .half_h = (float)w->refl_h * 0.5f,
+		.bend_x = (float)a->h * 0.55f * (float)w->refl_w / (float)a->w, .bend_y = (float)w->refl_h,
 	};
 	const uint32_t stride = sizeof(struct water_vtx);
 	/* plan view, scrolling */
@@ -1253,6 +1257,12 @@ static cel_mat4 caustic_matrix(float scale, float angle, float du, float dv)
 	return (cel_mat4){ { c, 0.3f * scale, -s, du, s, 0.45f * scale, c, dv, 0, 0, 0, 0, 0, 0, 0, 1 } };
 }
 
+/* v * to / from; round = from - 1 rounds up. */
+static int scaled(int v, uint32_t to, uint32_t from, uint32_t round)
+{
+	return (int)(((uint32_t)v * to + round) / from);
+}
+
 static void water_frame(struct pm_app *a, void *priv)
 {
 	struct water *w = priv;
@@ -1282,10 +1292,10 @@ static void water_frame(struct pm_app *a, void *priv)
 	/* the steepest waves reach this far beyond it */
 	mx = (int)a->h * 3 / 100 + 2;
 	my = (int)a->h * 8 / 100 + 2;
-	x0 = (x0 > mx ? x0 - mx : 0) / REFL_X;
-	y0 = (y0 > my ? y0 - my : 0) / REFL_Y;
-	x1 = (x1 + mx < (int)a->w ? x1 + mx : (int)a->w) / REFL_X;
-	y1 = (y1 + my < (int)a->h ? y1 + my : (int)a->h) / REFL_Y;
+	x0 = scaled(x0 > mx ? x0 - mx : 0, w->refl_w, a->w, 0);
+	y0 = scaled(y0 > my ? y0 - my : 0, w->refl_h, a->h, 0);
+	x1 = scaled(x1 + mx < (int)a->w ? x1 + mx : (int)a->w, w->refl_w, a->w, a->w - 1);
+	y1 = scaled(y1 + my < (int)a->h ? y1 + my : (int)a->h, w->refl_h, a->h, a->h - 1);
 
 	for (uint32_t i = 0; i < NUM_FIRES; i++)
 		w->flick[i] = flicker(t, i);

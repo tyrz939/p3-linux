@@ -903,42 +903,59 @@ static inline void pack4(__m128 r, __m128 g, __m128 b, __m128 a, __m64 *lo, __m6
 
 typedef __m64 m64_store __attribute__((aligned(4), may_alias));
 
+/* Vertices whose vectors are computed at a time: 4 KB with their frames, a quarter of L1. */
+#define EYE_TILE	64u
+
+/* Unit vectors to the eye in tangent space, x[4] y[4] z[4]: the same for every light. */
+struct eye4 {
+	_Alignas(16) float v[3][4];
+};
+
+/* Of n vertices, four at a time; end is where the frames of the chunk stop. */
+static void eye_vectors(struct eye4 *o, const struct basis4 *b, uint32_t n, const struct basis4 *end, vec3 eye)
+{
+	const __m128 ep[3] = { _mm_set1_ps(eye.x), _mm_set1_ps(eye.y), _mm_set1_ps(eye.z) };
+	const __m128 tiny = _mm_set1_ps(1e-6f);
+
+	for (; n; n -= 4, b++, o++) {
+		__m128 e[3], k;
+
+		if (end - b > 2)
+			for (size_t line = 0; line < sizeof(*b); line += 32)
+				_mm_prefetch((const char *)(b + 2) + line, _MM_HINT_NTA);
+		for (int i = 0; i < 3; i++)
+			e[i] = _mm_sub_ps(ep[i], _mm_load_ps(b->p[i]));
+		k = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e[0], e[0]), _mm_mul_ps(e[1], e[1])), _mm_mul_ps(e[2], e[2]));
+		k = pm_rsqrt4(_mm_add_ps(k, tiny));
+		_mm_store_ps(o->v[0], _mm_mul_ps(dot4(e, b->t), k));
+		_mm_store_ps(o->v[1], _mm_mul_ps(dot4(e, b->b), k));
+		_mm_store_ps(o->v[2], _mm_mul_ps(dot4(e, b->n), k));
+	}
+}
+
 /*
  * Tangent-space light and half vectors of n vertices, four at a time. Returns
  * whether any of them gets light. MMX packs the results, so nothing in here may
  * touch the x87 stack: keep it separate.
  */
-static __attribute__((noinline)) bool light_vectors(struct light_vtx *v, const struct basis4 *b, uint32_t n,
-						    vec3 light, vec3 eye, float radius)
+static __attribute__((noinline)) bool light_vectors(struct light_vtx *v, const struct basis4 *b, const struct eye4 *eye,
+						    uint32_t n, vec3 light, float radius)
 {
 	const __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1), tiny = _mm_set1_ps(1e-6f);
 	const __m128 half = _mm_set1_ps(127.5f), full = _mm_set1_ps(255), inv_r2 = _mm_set1_ps(1 / (radius * radius));
 	const __m128 lp[3] = { _mm_set1_ps(light.x), _mm_set1_ps(light.y), _mm_set1_ps(light.z) };
-	const __m128 ep[3] = { _mm_set1_ps(eye.x), _mm_set1_ps(eye.y), _mm_set1_ps(eye.z) };
 	const __m128 terminator = _mm_set1_ps(8);
 	__m128 any = zero;
 
-	for (; n; n -= 4, b++, v += 4) {
-		__m128 d[3], e[3], d2, e2, f, lt, lb, ln, ht, hb, hn;
+	for (; n; n -= 4, b++, eye++, v += 4) {
+		__m128 d[3], d2, h2, f, lt, lb, ln, ht, hb, hn;
 		__m64 l0, l1, h0, h1;
 
-		_mm_prefetch((const char *)(b + 2), _MM_HINT_NTA);
-		_mm_prefetch((const char *)(b + 2) + 32, _MM_HINT_NTA);
-		_mm_prefetch((const char *)(b + 2) + 64, _MM_HINT_NTA);
-		_mm_prefetch((const char *)(b + 2) + 96, _MM_HINT_NTA);
-		_mm_prefetch((const char *)(b + 2) + 128, _MM_HINT_NTA);
-		_mm_prefetch((const char *)(b + 2) + 160, _MM_HINT_NTA);
-		for (int i = 0; i < 3; i++) {
-			const __m128 p = _mm_load_ps(b->p[i]);
-
-			d[i] = _mm_sub_ps(lp[i], p);
-			e[i] = _mm_sub_ps(ep[i], p);
-		}
+		for (int i = 0; i < 3; i++)
+			d[i] = _mm_sub_ps(lp[i], _mm_load_ps(b->p[i]));
 		d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d[0], d[0]), _mm_mul_ps(d[1], d[1])), _mm_mul_ps(d[2], d[2]));
-		e2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e[0], e[0]), _mm_mul_ps(e[1], e[1])), _mm_mul_ps(e[2], e[2]));
 		f = _mm_max_ps(_mm_sub_ps(one, _mm_mul_ps(d2, inv_r2)), zero);
 		d2 = pm_rsqrt4(_mm_add_ps(d2, tiny));
-		e2 = pm_rsqrt4(_mm_add_ps(e2, tiny));
 		lt = _mm_mul_ps(dot4(d, b->t), d2);
 		lb = _mm_mul_ps(dot4(d, b->b), d2);
 		ln = _mm_mul_ps(dot4(d, b->n), d2);
@@ -946,16 +963,16 @@ static __attribute__((noinline)) bool light_vectors(struct light_vtx *v, const s
 		f = _mm_mul_ps(f, _mm_min_ps(_mm_max_ps(_mm_mul_ps(ln, terminator), zero), one));
 		any = _mm_or_ps(any, _mm_cmpgt_ps(f, zero));
 
-		ht = _mm_add_ps(lt, _mm_mul_ps(dot4(e, b->t), e2));
-		hb = _mm_add_ps(lb, _mm_mul_ps(dot4(e, b->b), e2));
-		hn = _mm_add_ps(ln, _mm_mul_ps(dot4(e, b->n), e2));
-		e2 = pm_rsqrt4(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(ht, ht), _mm_mul_ps(hb, hb)),
+		ht = _mm_add_ps(lt, _mm_load_ps(eye->v[0]));
+		hb = _mm_add_ps(lb, _mm_load_ps(eye->v[1]));
+		hn = _mm_add_ps(ln, _mm_load_ps(eye->v[2]));
+		h2 = pm_rsqrt4(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(ht, ht), _mm_mul_ps(hb, hb)),
 						     _mm_mul_ps(hn, hn)), tiny));
-		e2 = _mm_mul_ps(e2, half);
+		h2 = _mm_mul_ps(h2, half);
 		pack4(_mm_add_ps(_mm_mul_ps(lt, half), half), _mm_add_ps(_mm_mul_ps(lb, half), half),
 		      _mm_add_ps(_mm_mul_ps(ln, half), half), _mm_mul_ps(f, full), &l0, &l1);
-		pack4(_mm_add_ps(_mm_mul_ps(ht, e2), half), _mm_add_ps(_mm_mul_ps(hb, e2), half),
-		      _mm_add_ps(_mm_mul_ps(hn, e2), half), full, &h0, &h1);
+		pack4(_mm_add_ps(_mm_mul_ps(ht, h2), half), _mm_add_ps(_mm_mul_ps(hb, h2), half),
+		      _mm_add_ps(_mm_mul_ps(hn, h2), half), full, &h0, &h1);
 		*(m64_store *)&v[0] = _mm_unpacklo_pi32(l0, h0);
 		*(m64_store *)&v[1] = _mm_unpackhi_pi32(l0, h0);
 		*(m64_store *)&v[2] = _mm_unpacklo_pi32(l1, h1);
@@ -976,8 +993,8 @@ static bool in_reach(const struct pm_chunk *c, vec3 light, float radius)
 }
 
 /*
- * Vectors of mesh k for all lights, chunk by chunk so that its frames are fetched
- * once. Chunks that a light does not reach drop out on the way. light and eye are
+ * Vectors of mesh k for all lights, a tile at a time so that its frames are fetched
+ * once and what depends on the eye alone is computed once. Chunks that a light does not reach drop out on the way. light and eye are
  * in object space.
  */
 static void stream_lights(struct pm_app *a, struct chamber *c, int k, const vec3 light[NUM_LIGHTS], vec3 eye,
@@ -992,11 +1009,25 @@ static void stream_lights(struct pm_app *a, struct chamber *c, int k, const vec3
 		v[i] = pm_stream(a, g->nv * size, &from[i]);
 	for (uint32_t n = 0; n < g->nc; n++) {
 		const struct pm_chunk *u = &g->chunk[n];
+		const uint32_t end = u->v0 + u->nv;
+		const struct basis4 *b = c->basis[k];
+		bool near[NUM_LIGHTS], any = false;
+		struct eye4 to_eye[EYE_TILE / 4];
 
-		for (int i = 0; i < NUM_LIGHTS; i++)
-			c->lit[i][k][n] = c->seen[k][n] && in_reach(u, light[i], l[i].radius) &&
-					  light_vectors(&v[i][u->v0], &c->basis[k][u->v0 / 4], u->nv,
-							light[i], eye, l[i].radius);
+		for (int i = 0; i < NUM_LIGHTS; i++) {
+			near[i] = c->seen[k][n] && in_reach(u, light[i], l[i].radius);
+			any |= near[i];
+			c->lit[i][k][n] = false;
+		}
+		for (uint32_t at = u->v0; any && at < end; at += EYE_TILE) {
+			const uint32_t count = end - at < EYE_TILE ? end - at : EYE_TILE;
+
+			eye_vectors(to_eye, &b[at / 4], count, &b[end / 4], eye);
+			for (int i = 0; i < NUM_LIGHTS; i++)
+				if (near[i])
+					c->lit[i][k][n] |= light_vectors(&v[i][at], &b[at / 4], to_eye, count,
+									 light[i], l[i].radius);
+		}
 	}
 	for (int i = 0; i < NUM_LIGHTS; i++) {
 		const uint32_t to = c->off[i][k] + (a->frame & 1) * c->light_half;
@@ -1135,7 +1166,7 @@ static void draw_volume(struct pm_app *a, struct chamber *c, struct caster *k, c
 	pm_attr(a, CEL_ATTR_POS, k->vb, 0, 16, CEL_F32x3);
 	pm_attr(a, CEL_ATTR_WEIGHT, k->vb, 12, 16, CEL_F32x1);
 	pm_bind(a, inside ? c->vol_zfail : c->vol_zpass);
-	cel_set_stencil(a->cb, &st);
+	pm_stencil(a, &st);
 	cel_draw_idx16(a->cb, CEL_TRIS, k->idx, n);
 	pm_count_draw(a, n / 3, verts, n);
 }
@@ -1268,8 +1299,8 @@ static void dot3_frame(struct pm_app *a, void *priv)
 			cel_matrix(a->cb, CEL_MAT_MV0, &mv[k]);
 			pm_bind(a, c->light[k]);
 			if (shadows)
-				cel_set_stencil(a->cb, &st);
-			cel_set_combiner_colors(a->cb, argb(l[i].color, 1), argb(vmul(l[i].color, c->shine[k]), 1));
+				pm_stencil(a, &st);
+			pm_combiner_colors(a, argb(l[i].color, 1), argb(vmul(l[i].color, c->shine[k]), 1));
 			pm_bind_mesh(a, &c->mesh[k], PM_UV0 | PM_UV1);
 			pm_attr(a, CEL_ATTR_COLOR, c->light_vb, off + offsetof(struct light_vtx, l), stride, CEL_ARGB8);
 			pm_attr(a, CEL_ATTR_COLOR2, c->light_vb, off + offsetof(struct light_vtx, h), stride, CEL_ARGB8);

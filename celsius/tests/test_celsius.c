@@ -852,8 +852,79 @@ static void test_cube_maps(void)
 		      has_issue(&v, CEL_ISSUE_CUBE_Q, false) == (comps == 3),
 		      "cube_q with %d components", comps);
 		cel_cmdbuf_reset(c.cb);
+
+		/* The same once a flush has cut the draw off from its state. */
+		cel_set_target(c.cb, c.rt);
+		cel_bind(c.cb, st[CUBE_Q]);
+		cel_vbuf(c.cb, CEL_ATTR_POS, vb, 0, 12, CEL_F32x3);
+		cel_vbuf(c.cb, CEL_ATTR_TEX0, vb, 0, 16, CEL_F32x4);
+		cel_draw_arrays(c.cb, CEL_TRIS, 0, 3);
+		CHECK(!cel_flush(c.cb), "%s", cel_last_error(c.dev));
+		cel_vbuf(c.cb, CEL_ATTR_TEX0, vb, 0, 16, comps == 3 ? CEL_F32x3 : CEL_F32x4);
+		cel_draw_arrays(c.cb, CEL_TRIS, 0, 3);
+		CHECK(cel_flush(c.cb) == (comps == 3 ? -EINVAL : 0), "cube_q with %d components after a flush",
+		      comps);
+		CHECK(cel_cmdbuf_validation(c.cb)->errors == (comps == 3), "the report of that flush");
+		cel_cmdbuf_reset(c.cb);
+		REQUIRE(!cel_wait_idle(c.dev), c.dev);
 		cel_buffer_destroy(vb);
 	}
+
+	/* Without an array the constant counts, and that has all four. */
+	{
+		static const uint32_t two[] = { 0x00080c90, 0, 0 };	/* TX0_2F: no q */
+		cel_buffer *vb = upload(&c, dir, sizeof(dir), CEL_BUF_AGP);
+		struct cel_regs regs;
+		uint32_t *copy;
+		const uint32_t *w;
+		size_t n;
+
+		for (int f = 0; f < 6; f++) {
+			const float quad4[4][3] = {
+				{ 0, 0, 0 }, { 0, 40, 0 }, { 60, 40, 0 }, { 60, 0, 0 },
+			};
+			cel_buffer *pos = upload(&c, quad4, sizeof(quad4), CEL_BUF_AGP);
+
+			begin(&c, 0);
+			pixel_space(&c);
+			cel_bind(c.cb, st[CUBE_Q]);
+			cel_vbuf(c.cb, CEL_ATTR_POS, pos, 0, 12, CEL_F32x3);
+			if (f & 1)
+				CHECK(!cel_flush(c.cb), "%s", cel_last_error(c.dev));
+			cel_vertex_constant(c.cb, CEL_ATTR_TEX0, dir[f][0], dir[f][1], 77, dir[f][2]);
+			cel_draw_arrays(c.cb, CEL_QUADS, 0, 4);
+			finish(&c, NULL);
+			CHECK(pixel(&c, 30, 20) == face_color[f], "constant direction %d: %08x", f,
+			      pixel(&c, 30, 20));
+			cel_buffer_destroy(pos);
+		}
+		cel_set_target(c.cb, c.rt);
+		cel_bind(c.cb, st[CUBE_Q]);
+		cel_vbuf(c.cb, CEL_ATTR_POS, vb, 0, 12, CEL_F32x3);
+		cel_draw_arrays(c.cb, CEL_TRIS, 0, 3);
+		w = cel_cmdbuf_words(c.cb, &n);
+		copy = malloc((n + COUNT(two) + 6) * 4);
+		memcpy(copy, w, n * 4);
+		memcpy(copy + n, two, sizeof(two));
+		memcpy(copy + n + COUNT(two), copy + n - 6, 6 * 4);	/* that draw again */
+		memset(&regs, 0, sizeof(regs));
+		CHECK(cel_validate_stream(c.dev, copy, n, &regs, &v), "%s", v.issue[0].text);
+		CHECK(!cel_validate_stream(c.dev, copy + n, COUNT(two) + 6, &regs, &v) &&
+		      has_issue(&v, CEL_ISSUE_CUBE_Q, false), "a constant without q");
+		CHECK(cel_validate_pushbuf(c.dev, copy + n, COUNT(two) + 6, &v),
+		      "nothing is known about that state");
+		free(copy);
+		cel_cmdbuf_reset(c.cb);
+		cel_buffer_destroy(vb);
+	}
+
+	/* Two answers to where q comes from. */
+	d.tex[0] = cube;
+	d.sampler[0].cube_q = true;
+	CHECK(!cel_state_bake(c.dev, &d), "cube_q with a texture matrix");
+	d.sampler[0].matrix = false;
+	d.sampler[0].texgen = CEL_TEXGEN_REFLECTION_MAP;
+	CHECK(!cel_state_bake(c.dev, &d), "cube_q with texgen");
 
 	for (int mode = 0; mode < MODES; mode++)
 		cel_state_free(st[mode]);
@@ -1339,6 +1410,48 @@ static void test_pixel_pipeline(void)
 
 	free(depth);
 	free(stencil);
+	close_ctx(&c);
+}
+
+/* Z16 has no stencil, and drawing with it must not turn off that of Z24S8. */
+static void test_stencil_formats(void)
+{
+	struct ctx c = open_ctx(16, 16);
+	const cel_target_desc td = { .width = 16, .height = 16, .color = CEL_FMT_R5G6B5,
+				     .depth = CEL_FMT_Z16 };
+	cel_state *plain = bake(&c, &(cel_state_desc){ 0 });
+	cel_state *masked = bake(&c, &(cel_state_desc){
+		.stencil = { .enable = true, .func = NV_CMP_EQUAL, .ref = 1, .read_mask = 0xff,
+			     .write_mask = 0xff, .fail = NV_STENCIL_KEEP, .zfail = NV_STENCIL_KEEP,
+			     .zpass = NV_STENCIL_KEEP } });
+	uint32_t px[16 * 16];
+	cel_target *rt16;
+
+	REQUIRE(!cel_target_create(c.dev, &td, &rt16), c.dev);
+	for (int i = 0; i < 4; i++) {
+		const bool pass = i & 1;
+
+		cel_set_target(c.cb, rt16);
+		cel_clear(c.cb, CEL_CLEAR_ALL, 0, 1, 0);
+		pixel_space(&c);
+		cel_bind(c.cb, plain);
+		color(&c, 0xff00ff00);
+		quad(&c, 0, 0, 16, 16, 0, 0, 0);
+
+		cel_set_target(c.cb, c.rt);
+		cel_clear(c.cb, CEL_CLEAR_ALL, 0xff000000, 1, pass);
+		cel_bind(c.cb, masked);
+		color(&c, 0xffff0000);
+		quad(&c, 0, 0, 16, 16, 0, 0, 0);
+		finish(&c, NULL);
+		CHECK(pixel(&c, 8, 8) == (pass ? 0xffff0000 : 0xff000000), "round %d: %08x", i,
+		      pixel(&c, 8, 8));
+		REQUIRE(!cel_target_read_color(rt16, px), c.dev);
+		CHECK(px[8 * 16 + 8] == 0xff00ff00, "round %d: %08x in 16 bits", i, px[8 * 16 + 8]);
+	}
+	cel_target_destroy(rt16);
+	cel_state_free(plain);
+	cel_state_free(masked);
 	close_ctx(&c);
 }
 
@@ -2080,6 +2193,97 @@ static void test_ring(void)
 	}
 }
 
+static struct {
+	uint32_t kicks, stalls, get;
+	uint32_t live;	/* stalls that make progress */
+} dying;
+
+static uint32_t dying_get(struct cel_ring *r)
+{
+	(void)r;
+	return dying.get;
+}
+
+static void dying_kick(struct cel_ring *r, uint32_t put)
+{
+	(void)r;
+	(void)put;
+	dying.kicks++;
+}
+
+static int dying_stall(struct cel_ring *r)
+{
+	if (dying.stalls++ >= dying.live)
+		return -EIO;
+	dying.get = r->cur;	/* caught up */
+	return 0;
+}
+
+/* What cannot be sent as a whole must not be sent in part. */
+static void test_ring_errors(void)
+{
+	static uint32_t map[1024 + 1], s[4096];
+	const uint32_t indices = 1200, packet = indices / 2;
+	struct cel_ring r = { .map = map, .size = 1024, .get = dying_get, .kick = dying_kick,
+			      .stall = dying_stall };
+	size_t n = 0;
+
+	/* 4 KiB and a draw with 1200 indices: too much for half a ring. */
+	map[1024] = 0xcafe;
+	s[n++] = 0x000413fc;		/* BEGIN */
+	s[n++] = 5;
+	s[n++] = 0x40001800 | packet << 18;
+	n += packet;
+	s[n++] = 0x000413fc;		/* END */
+	s[n++] = 0;
+	CHECK(cel_ring_submit(&r, s, n, 1) == -E2BIG, "a packet of %u dwords", packet);
+	CHECK(!dying.kicks && !r.cur && !r.broken, "%u kicks for a draw that does not fit", dying.kicks);
+
+	/* The same behind a chunk that would fit, and with its end missing. */
+	memmove(&s[400], s, n * 4);
+	for (int i = 0; i < 400; i += 2) {
+		s[i] = 0x00040100;
+		s[i + 1] = 0;
+	}
+	CHECK(cel_ring_submit(&r, s, n + 400, 1) == -E2BIG && !dying.kicks, "%u kicks", dying.kicks);
+	for (int i = 0; i < 1000; i += 2) {
+		s[i] = 0x00040100;
+		s[i + 1] = 0;
+	}
+	s[1000] = 0x00100100;
+	CHECK(cel_ring_submit(&r, s, 1004, 1) == -EINVAL && !dying.kicks, "%u kicks", dying.kicks);
+	CHECK(!cel_ring_submit(&r, s, 4, 1) && dying.kicks == 1 && r.cur == 6, "the ring still works");
+
+	/* A GPU that dies half way: the next stream must not follow the torso. */
+	for (int i = 0; i < 4096; i += 2) {
+		s[i] = 0x00040100;
+		s[i + 1] = 0;
+	}
+	r.cur = dying.get = r.cached_get = 0;
+	dying.kicks = 0;
+	dying.live = 1;
+	CHECK(cel_ring_submit(&r, s, 4096, 1) == -EIO && dying.kicks > 1 && r.broken, "%u kicks",
+	      dying.kicks);
+	dying.kicks = 0;
+	dying.live = ~0u;
+	CHECK(cel_ring_submit(&r, s, 2, 2) == -EIO && !dying.kicks, "went on after half a stream");
+
+	/* It dies before the first one: nothing is lost. */
+	r = (struct cel_ring){ .map = map, .size = 1024, .cur = 700, .cached_get = 701,
+			       .get = dying_get, .kick = dying_kick, .stall = dying_stall };
+	dying.get = 701;
+	dying.stalls = dying.live = 0;
+	CHECK(cel_ring_submit(&r, s, 4, 1) == -EIO && !dying.kicks && !r.broken && r.cur == 700, "stall");
+
+	/* Nor does a GET outside the ring mean that there is space. */
+	dying.get = UINT32_MAX;
+	dying.stalls = 0;
+	CHECK(cel_ring_submit(&r, s, 4, 1) == -EIO && !dying.kicks && r.cached_get == 701, "wild GET");
+	dying.get = 1024;
+	CHECK(cel_ring_submit(&r, s, 4, 1) == -EIO && !dying.kicks, "GET just past the end");
+	CHECK(map[1024] == 0xcafe, "wrote past the ring");
+}
+
 /* ---------------------------------------------------- mipmaps and maths */
 
 static void test_mipmaps(void)
@@ -2193,6 +2397,105 @@ static void test_matrices(void)
 	CHECK(!bad, "%d results differ", bad);
 }
 
+/* Mistakes that have to end in an error instead of a hang or a stray write. */
+static void test_misuse(void)
+{
+	const int big = INT32_MAX;
+	struct ctx c = open_ctx(16, 16), o = open_ctx(16, 16);
+	cel_state *st = bake(&c, &(cel_state_desc){ 0 }), *ost = bake(&o, &(cel_state_desc){ 0 });
+	cel_buffer *b, *ob;
+
+	REQUIRE(!cel_buffer_create(c.dev, 4096, CEL_BUF_VRAM_LOW, &b), c.dev);
+	REQUIRE(!cel_buffer_create(o.dev, 4096, CEL_BUF_VRAM_LOW, &ob), o.dev);
+#define REJECTED(...)                                                                        \
+	do {                                                                                 \
+		cel_set_target(c.cb, c.rt);                                                  \
+		cel_bind(c.cb, st);                                                          \
+		__VA_ARGS__;                                                                 \
+		CHECK(cel_cmdbuf_error(c.cb) == -EINVAL, #__VA_ARGS__);                      \
+		CHECK(!cel_submit(c.cb), #__VA_ARGS__);                                      \
+	} while (0)
+	/* Things of another device. */
+	REJECTED(cel_set_target(c.cb, o.rt));
+	REJECTED(cel_bind(c.cb, ost));
+	REJECTED(cel_vbuf(c.cb, CEL_ATTR_POS, ob, 0, 8, CEL_F32x2));
+	REJECTED(cel_fill_rect(c.cb, o.rt, 0, 0, 1, 1, 0));
+	REJECTED(cel_blit(c.cb, c.rt, 0, 0, o.rt, 0, 0, 1, 1));
+	REJECTED(cel_blit(c.cb, o.rt, 0, 0, c.rt, 0, 0, 1, 1));
+	REJECTED(cel_copy(c.cb, b, 0, 64, ob, 0, 64, 64, 1));
+	REJECTED(cel_copy(c.cb, ob, 0, 64, b, 0, 64, 64, 1));
+	/* State between vertices. */
+	REJECTED(cel_imm_begin(c.cb, CEL_TRIS); cel_bind(c.cb, st));
+	REJECTED(cel_imm_begin(c.cb, CEL_TRIS); cel_set_cull(c.cb, CEL_CULL_BACK));
+	REJECTED(cel_imm_begin(c.cb, CEL_TRIS); cel_set_combiner_colors(c.cb, 0, 0));
+	REJECTED(cel_imm_begin(c.cb, CEL_TRIS); cel_set_stencil(c.cb, &(cel_stencil){ 0 }));
+	/* Rectangles whose far edge wraps around. */
+	REJECTED(cel_fill_rect(c.cb, c.rt, big, 0, big, 1, 0));
+	REJECTED(cel_fill_rect(c.cb, c.rt, 1, 1, 1, big, 0));
+	REJECTED(cel_blit(c.cb, c.rt, 0, 0, c.rt, 8, 8, big - 4, 1));
+#undef REJECTED
+
+	/* Those are legal, and clipped. */
+	begin(&c, 0);
+	cel_scissor(c.cb, 8, 8, big, big);
+	cel_clear(c.cb, CEL_CLEAR_COLOR, 0xff112233, 1, 0);
+	cel_scissor(c.cb, big, big, big, big);
+	cel_clear(c.cb, CEL_CLEAR_COLOR, 0xffffffff, 1, 0);
+	cel_scissor(c.cb, -big, -big, 8, 8);
+	cel_clear(c.cb, CEL_CLEAR_COLOR, 0xffffffff, 1, 0);
+	pixel_space(&c);
+	cel_bind(c.cb, st);
+	cel_viewport(c.cb, 0, 0, 16, 16, 0, 1);
+	quad(&c, 0, 0, 16, 16, 0, 0, 0);	/* the scissor lets nothing through */
+	finish(&c, NULL);
+	CHECK(!pixel(&c, 7, 7) && pixel(&c, 8, 8) == 0xff112233 && pixel(&c, 15, 15) == 0xff112233,
+	      "%08x %08x %08x", pixel(&c, 7, 7), pixel(&c, 8, 8), pixel(&c, 15, 15));
+
+	/* A spotlight without an opening is dark, but no reason for infinities. */
+	{
+		const cel_light spot = { .type = CEL_LIGHT_SPOT, .direction = { 0, 0, -1 },
+					 .diffuse = { 1, 1, 1 }, .spot_exponent = 1 };
+		cel_state *lit = bake(&c, &(cel_state_desc){ .lighting = true });
+
+		begin(&c, 0);
+		cel_bind(c.cb, lit);
+		cel_lights(c.cb, 1, &spot);
+		quad(&c, 0, 0, 1, 1, 0, 0, 0);
+		CHECK(cel_submit(c.cb), "%s", cel_last_error(c.dev));
+		cel_state_free(lit);
+	}
+
+	/* Image sizes whose product or row does not fit into 32 bits. */
+	{
+		static const uint32_t size[][2] = {
+			{ 0x10000, 0x10000 }, { 0x55555556, 1 }, { 1, 0x20000000 }, { 0x8000, 0x8001 },
+			{ 0, 1 }, { 1, 0 },
+		};
+		const uint32_t px = 0;
+
+		for (size_t i = 0; i < COUNT(size); i++) {
+			const uint32_t w = size[i][0], h = size[i][1];
+
+			CHECK(cel_write_ppm("/dev/null", w, h, &px) == -EINVAL, "ppm %ux%u", w, h);
+			CHECK(cel_write_bmp("/dev/null", w, h, &px) == -EINVAL, "bmp %ux%u", w, h);
+			CHECK(cel_write_png("/dev/null", w, h, &px) == -EINVAL, "png %ux%u", w, h);
+		}
+		CHECK(!cel_write_png("/dev/null", 1, 1, &px), "1x1");
+	}
+	{
+		struct cel_stream s = { .n = 4, .cap = 4 };
+
+		CHECK(!cel_stream_reserve(&s, SIZE_MAX / 2) && s.err == -ENOMEM && !s.dw,
+		      "a stream larger than the address space");
+	}
+	cel_buffer_destroy(b);
+	cel_buffer_destroy(ob);
+	cel_state_free(st);
+	cel_state_free(ost);
+	close_ctx(&o);
+	close_ctx(&c);
+}
+
 /* ------------------------------------------------------------- backends */
 
 /* A frame with several submits, target switches, textures and big draws. */
@@ -2266,7 +2569,305 @@ static void test_kernel_backends(void)
 	close_ctx(&ref);
 }
 
+/*
+ * A 4 KiB pushbuffer and a draw with 1200 indices, whose packet would not fit into
+ * half of that. The devices make it larger, and the picture is that of a large one.
+ */
+static void test_tiny_pushbuffer(void)
+{
+	static const struct {
+		enum fake_driver driver;
+		cel_backend backend;
+	} cases[] = {
+		{ FAKE_NONE, CEL_BACKEND_SW },
+		{ FAKE_NV11DRM, CEL_BACKEND_NV11DRM },
+		{ FAKE_NOUVEAU, CEL_BACKEND_NOUVEAU },
+	};
+	const cel_target_desc td = { .color = CEL_FMT_A8R8G8B8, .depth = CEL_FMT_Z24S8 };
+	static float v[21 * 11][2];
+	static uint16_t idx[1200];
+	uint32_t *want = NULL;
+	size_t n = 0;
+
+	for (int i = 0; i < 21 * 11; i++) {
+		v[i][0] = (float)(i % 21 * 3);
+		v[i][1] = (float)(i / 21 * 6);
+	}
+	for (int y = 0; y < 10; y++)
+		for (int x = 0; x < 20; x++) {
+			const uint16_t a = (uint16_t)(y * 21 + x), b = (uint16_t)(a + 21);
+			const uint16_t q[6] = { a, b, (uint16_t)(a + 1), (uint16_t)(a + 1), b,
+						(uint16_t)(b + 1) };
+
+			memcpy(&idx[n], q, sizeof(q));
+			n += 6;
+		}
+	CHECK(n == COUNT(idx), "%zu indices", n);
+	for (size_t i = 0; i < 2 * COUNT(cases); i++) {
+		const bool tiny = i & 1;
+		const char *err;
+		cel_buffer *vb;
+		cel_state *st;
+		struct ctx c;
+
+		if (cases[i / 2].driver)
+			fake_drm_install(cases[i / 2].driver);
+		c = open_ctx_desc(64, 64, (cel_device_desc){ .backend = cases[i / 2].backend,
+							     .push_size = tiny ? 4096 : 0 }, td);
+		st = bake(&c, &(cel_state_desc){ 0 });
+		vb = upload(&c, v, sizeof(v), CEL_BUF_AGP);
+		for (int frame = 0; frame < 20; frame++) {	/* and around the ring */
+			begin(&c, 0);
+			pixel_space(&c);
+			cel_bind(c.cb, st);
+			cel_vbuf(c.cb, CEL_ATTR_POS, vb, 0, 8, CEL_F32x2);
+			color(&c, 0xff804020);
+			for (int j = 0; j < 7; j++)	/* 4,200 dwords: more than a chunk */
+				cel_draw_idx16(c.cb, CEL_TRIS, idx, COUNT(idx));
+			finish(&c, NULL);
+		}
+		CHECK(pixel(&c, 1, 1) == 0xff804020 && pixel(&c, 59, 59) == 0xff804020 &&
+		      !pixel(&c, 61, 61), "case %zu: %08x %08x", i, pixel(&c, 1, 1), pixel(&c, 59, 59));
+		if (!want) {
+			want = malloc(64 * 64 * 4);
+			memcpy(want, c.px, 64 * 64 * 4);
+		}
+		CHECK(!memcmp(want, c.px, 64 * 64 * 4), "case %zu looks different", i);
+		cel_buffer_destroy(vb);
+		cel_state_free(st);
+		close_ctx(&c);
+		err = cases[i / 2].driver ? fake_drm_remove() : NULL;
+		CHECK(!err, "case %zu: %s", i, err);
+	}
+	free(want);
+}
+
+/*
+ * More relocations than one nouveau submit takes. The fake kernel moves every
+ * buffer in between and only loads those that a submit lists, so whatever the
+ * second part uses without having been told again is not there.
+ */
+static void test_nouveau_split(void)
+{
+	/* Fills (2 relocations each) up front, and between two equal draws. */
+	static const struct {
+		int before, between;
+		uint32_t submits;
+	} cases[] = {
+		{ 0, 0, 1 }, { 511, 0, 2 }, { 0, 511, 2 }, { 500, 5, 2 }, { 503, 0, 2 },
+		{ 100, 2000, 5 }, { 502, 504, 3 },
+	};
+	const cel_target_desc td = { .color = CEL_FMT_A8R8G8B8, .depth = CEL_FMT_Z24S8 };
+	static const struct {
+		float x, y, s, t;
+	} v[] = { { 0, 0, 0, 0 }, { 0, 64, 0, 1 }, { 64, 0, 1, 0 }, { 32, 32, .5f, .5f },
+		  { 32, 64, .5f, 1 }, { 64, 32, 1, .5f } };
+	const uint32_t texel[4] = { 0xff3060c0, 0xff3060c0, 0xff3060c0, 0xff3060c0 };
+
+	for (size_t i = 0; i < COUNT(cases); i++) {
+		struct fake_drm_stats before, after;
+		cel_texture *tex;
+		cel_buffer *vb;
+		const char *err;
+		cel_state *st;
+		struct ctx c;
+
+		fake_drm_install(FAKE_NOUVEAU);
+		c = open_ctx_desc(64, 64, (cel_device_desc){ .backend = CEL_BACKEND_NOUVEAU }, td);
+		tex = make_texture(&c, (cel_texture_desc){ .width = 2, .height = 2 }, texel);
+		st = bake(&c, &(cel_state_desc){ .combiner = &cel_rc_preset_replace, .tex = { tex },
+						 .depth = CEL_DEPTH_LESS });
+		vb = upload(&c, v, sizeof(v), CEL_BUF_VRAM_LOW);
+		before = fake_drm_get_stats();
+
+		begin(&c, 0xff000000);
+		pixel_space(&c);
+		for (int j = 0; j < cases[i].before; j++)
+			cel_fill_rect(c.cb, c.rt, j % 64, 62, 1, 1, 0xff00ff00);
+		cel_bind(c.cb, st);
+		cel_vbuf(c.cb, CEL_ATTR_POS, vb, 0, 16, CEL_F32x2);
+		cel_vbuf(c.cb, CEL_ATTR_TEX0, vb, 8, 16, CEL_F32x2);
+		cel_draw_arrays(c.cb, CEL_TRIS, 0, 3);
+		for (int j = 0; j < cases[i].between; j++)
+			cel_fill_rect(c.cb, c.rt, 63, j % 64, 1, 1, 0xffff0000);
+		cel_draw_arrays(c.cb, CEL_TRIS, 3, 3);	/* nothing is dirty here */
+		finish(&c, NULL);
+		after = fake_drm_get_stats();
+		CHECK(after.submits - before.submits == cases[i].submits, "case %zu: %u submits", i,
+		      after.submits - before.submits);
+		CHECK(pixel(&c, 4, 4) == texel[0] && pixel(&c, 40, 40) == texel[0],
+		      "case %zu: triangles %08x, %08x", i, pixel(&c, 4, 4), pixel(&c, 40, 40));
+		CHECK(pixel(&c, 60, 60) == 0xff000000, "case %zu: background %08x", i, pixel(&c, 60, 60));
+		if (cases[i].between >= 64)
+			CHECK(pixel(&c, 63, 20) == 0xffff0000 && pixel(&c, 63, 63) == 0xffff0000,
+			      "case %zu: fills are missing", i);
+		if (cases[i].before >= 64)
+			CHECK(pixel(&c, 40, 62) == 0xff00ff00, "case %zu: early fills are missing", i);
+		cel_texture_destroy(tex);
+		cel_state_free(st);
+		cel_buffer_destroy(vb);
+		close_ctx(&c);
+		err = fake_drm_remove();
+		CHECK(!err, "case %zu: %s", i, err);
+	}
+}
+
+/* A DMA_GET that keeps changing, but outside the ring, is no progress. */
+static void test_wild_get(void)
+{
+	const cel_device_desc desc = { .backend = CEL_BACKEND_NV11DRM, .push_size = 32u << 10 };
+	cel_device *dev;
+	cel_cmdbuf *cb;
+	cel_target *rt;
+	const char *err;
+	bool sent = true;
+
+	fake_drm_install(FAKE_NV11DRM);
+	REQUIRE(!cel_device_open(&desc, &dev), dev);
+	REQUIRE(!cel_cmdbuf_create(dev, &cb), dev);
+	REQUIRE(!cel_target_create(dev, &(cel_target_desc){ .width = 64, .height = 64,
+			.color = CEL_FMT_X8R8G8B8, .depth = CEL_FMT_Z24S8 }, &rt), dev);
+	fake_drm_run_wild();
+	for (int i = 0; sent && i < 10000; i++) {
+		cel_set_target(cb, rt);
+		cel_clear(cb, CEL_CLEAR_COLOR, 0, 1, 0);
+		sent = cel_submit(cb);
+	}
+	CHECK(!sent && strstr(cel_last_error(dev), "outside the pushbuffer"), "%s", cel_last_error(dev));
+	cel_target_destroy(rt);
+	cel_cmdbuf_destroy(cb);
+	cel_device_close(dev);
+	err = fake_drm_remove();
+	CHECK(!err, "%s", err);
+}
+
 /* -------------------------------------------------------------- display */
+
+/* Is the whole screen this colour? */
+static void check_screen(uint32_t x8, uint32_t r5, const char *what)
+{
+	const struct fake_drm_screen s = fake_drm_get_screen();
+	uint32_t bad = 0;
+
+	for (uint32_t y = 0; y < s.height; y++)
+		for (uint32_t x = 0; x < s.width; x++)
+			bad += s.format == DRM_FORMAT_RGB565 ?
+			       ((const uint16_t *)(s.pixels + y * s.pitch))[x] != r5 :
+			       ((const uint32_t *)(s.pixels + y * s.pitch))[x] != x8;
+	CHECK(!bad, "%s: %u wrong pixels on screen", what, bad);
+}
+
+static int present_color(cel_device *dev, cel_cmdbuf *cb, cel_display *disp, uint32_t argb)
+{
+	cel_set_target(cb, cel_display_backbuffer(disp));
+	cel_clear(cb, CEL_CLEAR_COLOR, argb, 1, 0);
+	REQUIRE(cel_submit(cb), dev);
+	return cel_display_present(disp, true);
+}
+
+/* Trouble with the display, one kind per device. */
+static void test_display_errors(void)
+{
+	static const struct {
+		enum fake_flip flip;
+		int err;
+	} flips[] = {
+		{ FLIP_OK, 0 }, { FLIP_STRAY, 0 }, { FLIP_LOST, -ETIME }, { FLIP_EOF, -EIO },
+		{ FLIP_GARBAGE, -EIO },
+	};
+
+	for (size_t i = 0; i < COUNT(flips) * 2; i++) {
+		const int want = flips[i / 2].err;
+		const bool two = i & 1;		/* no memory for a third buffer */
+		cel_target *back;
+		cel_display_info info;
+		cel_buffer *hog = NULL;
+		cel_display *disp;
+		cel_device *dev;
+		cel_cmdbuf *cb;
+		const char *err;
+
+		fake_drm_install(FAKE_NV11DRM);
+		REQUIRE(!cel_device_open(&(cel_device_desc){ .backend = CEL_BACKEND_NV11DRM }, &dev), dev);
+		REQUIRE(!cel_cmdbuf_create(dev, &cb), dev);
+		if (two)
+			REQUIRE(!cel_buffer_create(dev, 13u << 20, CEL_BUF_VRAM_LOW, &hog), dev);
+		REQUIRE(!cel_display_open(dev, 640, 480, CEL_FMT_X8R8G8B8, &disp), dev);
+		cel_display_get_info(disp, &info);
+		CHECK(info.buffers == (two ? 2 : 3) && !cel_last_error(dev)[0], "%u buffers", info.buffers);
+
+		REQUIRE(!present_color(dev, cb, disp, 0xffff0000), dev);
+		REQUIRE(!present_color(dev, cb, disp, 0xff00ff00), dev);
+		check_screen(two ? 0xff00ff00 : 0xffff0000, 0, "before");
+		CHECK(!two || !fake_drm_get_screen().busy_flips, "two buffers cannot be pipelined");
+		fake_drm_break_flips(flips[i / 2].flip);
+		back = cel_display_backbuffer(disp);
+		CHECK(present_color(dev, cb, disp, 0xff0000ff) == want, "case %zu: %s", i,
+		      cel_last_error(dev));
+		if (want)
+			CHECK(!cel_display_backbuffer(disp) && strstr(cel_last_error(dev), "earlier"),
+			      "case %zu: got a buffer that may be on screen: %s", i, cel_last_error(dev));
+		else
+			CHECK(cel_display_backbuffer(disp) && cel_display_backbuffer(disp) != back,
+			      "case %zu: back buffer", i);
+		fake_drm_break_flips(FLIP_OK);
+		/* Nobody knows what is on the screen, so that cannot be made good. */
+		if (want) {
+			CHECK(cel_display_present(disp, true) == want && cel_display_finish(disp) == want &&
+			      !cel_display_backbuffer(disp), "case %zu: went on", i);
+			/* A client that does not look gets an error, too. */
+			cel_set_target(cb, cel_display_backbuffer(disp));
+			cel_clear(cb, CEL_CLEAR_COLOR, 0xffffffff, 1, 0);
+			CHECK(!cel_submit(cb) && strstr(cel_last_error(dev), "no render target"),
+			      "case %zu: drew to no target: %s", i, cel_last_error(dev));
+		} else {
+			CHECK(!present_color(dev, cb, disp, 0xffffffff) && !cel_display_finish(disp),
+			      "case %zu: %s", i, cel_last_error(dev));
+			check_screen(0xffffffff, 0, "after");
+		}
+		CHECK(!cel_display_close(disp), "case %zu: %s", i, cel_last_error(dev));
+		cel_buffer_destroy(hog);
+		cel_cmdbuf_destroy(cb);
+		cel_device_close(dev);
+		err = fake_drm_remove();
+		CHECK(!err, "case %zu: %s", i, err);
+	}
+
+	/* A refused flip changes nothing: try again. */
+	for (int i = 0; i < 3; i++) {
+		cel_display *disp;
+		cel_device *dev;
+		cel_cmdbuf *cb;
+		const char *err;
+
+		fake_drm_install(FAKE_NV11DRM);
+		REQUIRE(!cel_device_open(&(cel_device_desc){ .backend = CEL_BACKEND_NV11DRM }, &dev), dev);
+		REQUIRE(!cel_cmdbuf_create(dev, &cb), dev);
+		if (i == 0) {
+			fake_drm_fail_ioctl(DRM_IOCTL_MODE_GETCRTC);
+			CHECK(cel_display_open(dev, 640, 480, CEL_FMT_X8R8G8B8, &disp) == -EIO && !disp &&
+			      strstr(cel_last_error(dev), "query") && !fake_drm_get_screen().mode_sets,
+			      "took a screen it cannot give back: %s", cel_last_error(dev));
+		}
+		REQUIRE(!cel_display_open(dev, 640, 480, CEL_FMT_X8R8G8B8, &disp), dev);
+		REQUIRE(!present_color(dev, cb, disp, 0xffff0000), dev);
+		if (i == 1) {
+			fake_drm_fail_ioctl(DRM_IOCTL_MODE_PAGE_FLIP);
+			CHECK(present_color(dev, cb, disp, 0xff00ff00) == -EIO, "refused flip");
+		}
+		CHECK(!present_color(dev, cb, disp, 0xff0000ff), "%s", cel_last_error(dev));
+		check_screen(0xffff0000, 0, "the queued frame");
+		REQUIRE(!cel_display_finish(disp), dev);
+		check_screen(0xff0000ff, 0, "the last frame");
+		if (i == 2)	/* cleanup goes on after an error, and reports it */
+			fake_drm_fail_ioctl(DRM_IOCTL_MODE_RMFB);
+		CHECK(cel_display_close(disp) == (i == 2 ? -EIO : 0), "close: %s", cel_last_error(dev));
+		cel_cmdbuf_destroy(cb);
+		cel_device_close(dev);
+		err = fake_drm_remove();
+		CHECK(!err == (i != 2), "%s", err);	/* that framebuffer is still there */
+	}
+}
 
 static void test_display_format(cel_format color, uint32_t w, uint32_t h, uint32_t pitch,
 				uint32_t fourcc)
@@ -2310,7 +2911,6 @@ static void test_display_format(cel_format color, uint32_t w, uint32_t h, uint32
 
 	for (size_t i = 0; i < COUNT(frame); i++) {
 		cel_target *rt = cel_display_backbuffer(disp);
-		uint32_t bad = 0;
 
 		seen[i] = rt;
 		cel_target_get_desc(rt, &td);
@@ -2323,20 +2923,25 @@ static void test_display_format(cel_format color, uint32_t w, uint32_t h, uint32
 		cel_clear(cb, CEL_CLEAR_ALL, frame[i].argb, 1, 0);
 		REQUIRE(cel_submit(cb), dev);
 		REQUIRE(!cel_display_present(disp, i & 1), dev);
-		s = fake_drm_get_screen();
-		for (uint32_t y = 0; y < h; y++)
-			for (uint32_t x = 0; x < w; x++)
-				bad += td.color == CEL_FMT_R5G6B5 ?
-				       ((const uint16_t *)(s.pixels + y * s.pitch))[x] != frame[i].r5 :
-				       ((const uint32_t *)(s.pixels + y * s.pitch))[x] != frame[i].x8;
-		CHECK(!bad, "frame %zu: %u wrong pixels on screen", i, bad);
+		/* This frame is queued, the one before on the screen. */
+		if (i)
+			check_screen(frame[i - 1].x8, frame[i - 1].r5, "one behind");
+		CHECK(fake_drm_get_screen().busy_flips == i, "the GPU ran dry before flip %zu", i);
+		CHECK(fake_drm_get_stats().busy, "frame %zu: presenting waited for its own frame", i);
 	}
-	CHECK(seen[0] != seen[1] && seen[0] == seen[2] && seen[1] == seen[3], "buffers alternate");
-	CHECK(cel_target_depth_buffer(seen[0]) == cel_target_depth_buffer(seen[1]),
-	      "one depth buffer for both");
+	REQUIRE(!cel_display_finish(disp), dev);
+	check_screen(frame[3].x8, frame[3].r5, "finished");
+	REQUIRE(!cel_display_finish(disp), dev);
+	s = fake_drm_get_screen();
+	CHECK(seen[0] != seen[1] && seen[0] != seen[2] && seen[1] != seen[2] && seen[0] == seen[3],
+	      "three buffers in turn");
+	CHECK(cel_target_depth_buffer(seen[0]) == cel_target_depth_buffer(seen[1]) &&
+	      cel_target_depth_buffer(seen[0]) == cel_target_depth_buffer(seen[2]),
+	      "one depth buffer for all");
 	cel_display_get_info(disp, &info);
-	CHECK(s.mode_sets == 1 && s.sync_flips == 2 && s.async_flips == 2 && info.presents == 4,
-	      "%u mode sets, %u + %u flips", s.mode_sets, s.sync_flips, s.async_flips);
+	CHECK(s.mode_sets == 1 && s.sync_flips == 2 && s.async_flips == 2 && info.presents == 4 &&
+	      info.buffers == 3, "%u mode sets, %u + %u flips", s.mode_sets, s.sync_flips,
+	      s.async_flips);
 
 	CHECK(!cel_display_close(disp), "%s", cel_last_error(dev));
 	s = fake_drm_get_screen();
@@ -2375,9 +2980,16 @@ static void test_display(void)
 		cel_clear(cb, CEL_CLEAR_COLOR, 0, 1, 0);
 		fake_drm_hang();
 		REQUIRE(cel_submit(cb), dev);
+		/* The next frame meets it, or whoever asks for this one. */
+		CHECK(!cel_display_present(disp, false), "%s", cel_last_error(dev));
+		CHECK(cel_display_finish(disp) == -EIO, "hang not reported");
+		cel_set_target(cb, cel_display_backbuffer(disp));
+		cel_clear(cb, CEL_CLEAR_COLOR, 0, 1, 0);
+		REQUIRE(cel_submit(cb), dev);
 		CHECK(cel_display_present(disp, false) == -EIO, "hang not reported");
 		CHECK(!fake_drm_get_screen().async_flips, "flip to an unfinished frame");
-		CHECK(!cel_display_close(disp), "%s", cel_last_error(dev));
+		CHECK(cel_display_close(disp) == -EIO, "hang not reported by close");
+		CHECK(!fake_drm_get_screen().pixels, "the CRTC is still on");
 		cel_cmdbuf_destroy(cb);
 		cel_device_close(dev);
 		err = fake_drm_remove();
@@ -2453,6 +3065,7 @@ int main(int argc, char **argv)
 		{ "shadow volumes", test_shadow_volumes },
 		{ "textures", test_textures },
 		{ "pixel pipeline", test_pixel_pipeline },
+		{ "16/32-bit stencil", test_stencil_formats },
 		{ "fog", test_fog },
 		{ "tile pitch", test_tile_pitch },
 		{ "primitives", test_primitives },
@@ -2460,10 +3073,16 @@ int main(int argc, char **argv)
 		{ "flush", test_flush },
 		{ "lazy state", test_lazy_state },
 		{ "pushbuffer ring", test_ring },
+		{ "ring errors", test_ring_errors },
+		{ "misuse", test_misuse },
 		{ "mipmaps", test_mipmaps },
 		{ "matrices", test_matrices },
 		{ "kernel backends", test_kernel_backends },
+		{ "tiny pushbuffer", test_tiny_pushbuffer },
+		{ "nouveau splits", test_nouveau_split },
+		{ "GET outside the ring", test_wild_get },
 		{ "display", test_display },
+		{ "display errors", test_display_errors },
 		{ "checksums", test_checksums },
 	};
 	bool run_bench = false;

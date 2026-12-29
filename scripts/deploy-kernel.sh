@@ -28,15 +28,31 @@ if [ ! -f "$BZIMAGE" ]; then
   exit 1
 fi
 
+if [ "$MODE" != "--kexec" ] && [ "$MODE" != "--install" ]; then
+  echo "ERROR: Unknown mode '$MODE' (expected --kexec or --install)" >&2
+  exit 1
+fi
+
 SSH_OPTS=(-p "$PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o BatchMode=yes)
 RSYNC_RSH="ssh -p ${PORT} -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
 
+BOOT_RW=0
+cleanup() {
+  if [ "$BOOT_RW" -eq 1 ]; then
+    ssh "${SSH_OPTS[@]}" "root@${HOST}" 'sync && mount -o remount,ro /boot' 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 if [ "$MODE" = "--kexec" ]; then
   OLD_BOOT_ID=$(ssh "${SSH_OPTS[@]}" "root@${HOST}" 'cat /proc/sys/kernel/random/boot_id')
+  DEPLOY_TOKEN="p3_deploy=$(date +%s)-$$"
   echo "==> Current target boot_id: $OLD_BOOT_ID"
+  echo "==> Candidate deploy token: $DEPLOY_TOKEN"
 
   echo "==> Remounting /boot rw and uploading candidate kernel to /boot/bzImage.test..."
-  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mount -o remount,rw /boot'
+  BOOT_RW=1
+  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mountpoint -q /boot && mount -o remount,rw /boot'
   rsync -av -e "$RSYNC_RSH" "$BZIMAGE" "root@${HOST}:/boot/bzImage.test"
 
   if [ -d "$MODULES_DIR" ]; then
@@ -45,19 +61,27 @@ if [ "$MODE" = "--kexec" ]; then
   fi
 
   ssh "${SSH_OPTS[@]}" "root@${HOST}" 'sync && mount -o remount,ro /boot'
+  BOOT_RW=0
 
   echo "==> Triggering fast kexec into /boot/bzImage.test (known-good /boot/bzImage untouched)..."
-  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'nohup sh -c "sleep 1; /usr/sbin/p3-kexec /boot/bzImage.test" >/dev/null 2>&1 &'
+  ssh "${SSH_OPTS[@]}" "root@${HOST}" "nohup sh -c 'sleep 1; /usr/sbin/p3-kexec /boot/bzImage.test ${DEPLOY_TOKEN}' >/dev/null 2>&1 &"
 
-  echo "==> Waiting for target to return on SSH with a new boot_id..."
+  echo "==> Waiting up to 45s for candidate kernel to return on SSH with matching $DEPLOY_TOKEN..."
   sleep 3
+  DEADLINE=$(( $(date +%s) + 45 ))
   PROMOTED=0
-  for i in $(seq 1 45); do
-    NEW_BOOT_ID=$(ssh "${SSH_OPTS[@]}" "root@${HOST}" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)
+  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    STATE=$(ssh "${SSH_OPTS[@]}" "root@${HOST}" 'printf "%s\n%s\n" "$(cat /proc/sys/kernel/random/boot_id)" "$(cat /proc/cmdline)"' 2>/dev/null || true)
+    NEW_BOOT_ID=$(printf '%s\n' "$STATE" | sed -n '1p')
+    NEW_CMDLINE=$(printf '%s\n' "$STATE" | sed -n '2p')
     if [ -n "$NEW_BOOT_ID" ] && [ "$NEW_BOOT_ID" != "$OLD_BOOT_ID" ]; then
-      echo "==> Target came back online! New boot_id: $NEW_BOOT_ID"
-      echo "==> Promoting /boot/bzImage.test -> /boot/bzImage (backup -> /boot/bzImage.prev)..."
-      ssh "${SSH_OPTS[@]}" "root@${HOST}" 'sh -eu' <<'PROMOTE_EOF'
+      case " $NEW_CMDLINE " in
+        *" ${DEPLOY_TOKEN} "*)
+          echo "==> Candidate verified online! boot_id=$NEW_BOOT_ID ($DEPLOY_TOKEN matched)"
+          echo "==> Promoting /boot/bzImage.test -> /boot/bzImage (backup -> /boot/bzImage.prev)..."
+          BOOT_RW=1
+          ssh "${SSH_OPTS[@]}" "root@${HOST}" 'sh -eu' <<'PROMOTE_EOF'
+mountpoint -q /boot
 mount -o remount,rw /boot
 if [ -f /boot/bzImage ]; then
   cp -f /boot/bzImage /boot/bzImage.prev
@@ -67,25 +91,43 @@ sync
 mount -o remount,ro /boot
 echo "Running: $(uname -a)"
 PROMOTE_EOF
-      PROMOTED=1
-      break
+          BOOT_RW=0
+          PROMOTED=1
+          break
+          ;;
+        *)
+          echo "ERROR: Target rebooted (new boot_id=$NEW_BOOT_ID) WITHOUT $DEPLOY_TOKEN in /proc/cmdline!" >&2
+          echo "       Candidate kernel likely panicked and BIOS fell back to known-good /boot/bzImage." >&2
+          echo "       Refusing to promote /boot/bzImage.test!" >&2
+          exit 1
+          ;;
+      esac
     fi
     sleep 1
   done
 
   if [ "$PROMOTED" -ne 1 ]; then
-    echo "ERROR: Target did not return with a new boot_id within 45s!" >&2
+    echo "ERROR: Candidate kernel did not return within 45s!" >&2
     echo "       /boot/bzImage was NOT overwritten; reboot/panic timeout restores known-good kernel." >&2
     exit 1
   fi
 else
   echo "==> Deploying kernel directly to /boot/bzImage on root@${HOST}..."
-  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mount -o remount,rw /boot && if [ -f /boot/bzImage ]; then cp -f /boot/bzImage /boot/bzImage.prev; fi'
-  rsync -av -e "$RSYNC_RSH" "$BZIMAGE" "root@${HOST}:/boot/bzImage"
   if [ -d "$MODULES_DIR" ]; then
-    echo "==> Syncing /lib/modules..."
+    echo "==> Syncing /lib/modules first..."
     rsync -av -e "$RSYNC_RSH" "${MODULES_DIR}/" "root@${HOST}:/lib/modules/"
   fi
-  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'sync && mount -o remount,ro /boot'
+  BOOT_RW=1
+  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'mountpoint -q /boot && mount -o remount,rw /boot'
+  rsync -av -e "$RSYNC_RSH" "$BZIMAGE" "root@${HOST}:/boot/bzImage.new"
+  ssh "${SSH_OPTS[@]}" "root@${HOST}" 'sh -eu' <<'INSTALL_EOF'
+if [ -f /boot/bzImage ]; then
+  cp -f /boot/bzImage /boot/bzImage.prev
+fi
+mv -f /boot/bzImage.new /boot/bzImage
+sync
+mount -o remount,ro /boot
+INSTALL_EOF
+  BOOT_RW=0
   echo "==> Kernel installed to /boot/bzImage (remounted ro). Reboot or run p3-kexec to activate."
 fi

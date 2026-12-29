@@ -7,7 +7,6 @@
  * hit different memory controller units, which it measured as up to 9 times
  * faster. Buffers never move, so there is no TTM and there are no relocations.
  */
-#include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_managed.h>
@@ -27,73 +26,104 @@ static bool nv11_tile_pitch_valid(u32 pitch)
 	return (units >> __ffs(units)) <= 7;
 }
 
-static void nv11_tile_update(struct nv11_device *nv, int i)
+/*
+ * Load region @i into both engines. PFB remaps addresses the moment a region
+ * changes, so nothing may be in flight: the caller holds nv->lock and got the
+ * GPU quiet under it. False if an engine disagrees; nothing is written then.
+ */
+static bool nv11_tile_update(struct nv11_device *nv, int i)
 {
 	unsigned long flags;
+	bool ok;
 
-	/* nv->lock keeps the engines from being halted or reset under us. */
-	mutex_lock(&nv->lock);
-	if (!nv->halted) {
-		spin_lock_irqsave(&nv->hw_lock, flags);
-		nv11_fifo_pause(nv);
-		nv11_gr_idle(nv, NV11_ATOMIC_IDLE_US);
+	if (nv->halted)
+		return true;	/* nv11_quiesce() clears all of them */
+
+	spin_lock_irqsave(&nv->hw_lock, flags);
+	ok = nv11_fifo_pause(nv) && nv11_gr_idle(nv, NV11_ATOMIC_IDLE_US);
+	if (ok)
 		nv11_tile_prog(nv, i);
-		nv11_fifo_resume(nv);
-		spin_unlock_irqrestore(&nv->hw_lock, flags);
-		if (nv->tile[i].addr && !(nv_rd32(nv, NV_PFB_TSTATUS(i)) & NV_PFB_TSTATUS_VALID))
-			drm_dbg(&nv->drm, "tile region %d not reported valid\n", i);
-	}
-	mutex_unlock(&nv->lock);
+	nv11_fifo_resume(nv);
+	spin_unlock_irqrestore(&nv->hw_lock, flags);
+
+	if (ok && nv->tile[i].addr && !(nv_rd32(nv, NV_PFB_TSTATUS(i)) & NV_PFB_TSTATUS_VALID))
+		drm_dbg(&nv->drm, "tile region %d not reported valid\n", i);
+	return ok;
 }
 
-/* Claim a region for [addr, addr + size); -1 if all are taken. mm_lock held. */
+/*
+ * Claim a region for [addr, addr + size); -1 if there is none to be had, and
+ * the buffer stays linear. mm_lock held.
+ */
 static int nv11_tile_get(struct nv11_device *nv, u32 addr, u32 size, u32 pitch)
 {
+	bool ok;
 	int i;
 
-	for (i = 0; i < NV11_TILE_REGIONS; i++) {
-		if (nv->tile[i].addr)
-			continue;
-		nv->tile[i].addr = NV_PFB_TILE_ENABLE | addr;
-		nv->tile[i].limit = addr + size - 1;
-		nv->tile[i].pitch = pitch;
-		nv11_tile_update(nv, i);
-		return i;
-	}
-	return -1;
+	for (i = 0; i < NV11_TILE_REGIONS && nv->tile[i].addr; i++)
+		;
+	if (i == NV11_TILE_REGIONS)
+		return -1;
+
+	mutex_lock(&nv->lock);
+	nv11_gpu_quiet(nv);
+	nv->tile[i].addr = NV_PFB_TILE_ENABLE | addr;
+	nv->tile[i].limit = addr + size - 1;
+	nv->tile[i].pitch = pitch;
+	ok = nv11_tile_update(nv, i);
+	if (!ok)
+		memset(&nv->tile[i], 0, sizeof(nv->tile[i]));
+	mutex_unlock(&nv->lock);
+
+	if (!ok)
+		drm_warn(&nv->drm, "GPU not idle, tile region %d left alone\n", i);
+	return ok ? i : -1;
 }
 
+/* Give a region back. mm_lock and nv->lock held, the GPU is quiet. */
 static void nv11_tile_put(struct nv11_device *nv, int i)
 {
 	memset(&nv->tile[i], 0, sizeof(nv->tile[i]));
-	nv11_tile_update(nv, i);
+	if (nv11_tile_update(nv, i))
+		return;
+
+	/* The range is about to be reused, so the region cannot stay. A reset
+	 * reloads every region from the table, this one as unused. */
+	drm_warn(&nv->drm, "GPU not idle, resetting to clear tile region %d\n", i);
+	if (nv->chan.active && !nv->chan.stopped)
+		nv11_channel_kill(nv, "blocks a tile region");
+	else
+		nv11_engine_reset(nv);
 }
 
 /* --------------------------------------------------------- buffer lifetime */
 
+/*
+ * Freeing is one step under both locks. From the moment the GPU is seen idle
+ * until the range is back in its pool no client can submit anything, so queued
+ * commands can neither reach pages that belong to somebody else by now nor a
+ * successor in VRAM. Once nv->halted is set the GPU is idle for good, and
+ * everything below knows that, so this needs no gate of its own: skipping the wait
+ * because a shutdown has begun would free pages under DMA that has not ended yet.
+ * The last reference is never dropped with nv->lock held,
+ * except for the doorbell object, which has no node and skips all this.
+ */
 static void nv11_bo_free(struct drm_gem_object *gem)
 {
 	struct nv11_device *nv = to_nv11(gem->dev);
 	struct nv11_bo *bo = to_nv11_bo(gem);
-	int idx;
 
 	if (drm_mm_node_allocated(&bo->node)) {
-		bool alive = drm_dev_enter(&nv->drm, &idx);
-
-		/* VRAM can be reused at once, system pages must be quiet first. */
-		if (alive && (bo->agp || bo->pages))
-			nv11_gpu_sync(nv);
-		nv11_gart_unbind(nv, bo);
-
 		mutex_lock(&nv->mm_lock);
-		if (alive && bo->tile >= 0)
+		mutex_lock(&nv->lock);
+		nv11_gpu_quiet(nv);
+		nv11_gart_unbind(nv, bo);
+		if (bo->tile >= 0)
 			nv11_tile_put(nv, bo->tile);
 		nv->pool_used[bo->domain] -= bo->node.size;
 		drm_mm_remove_node(&bo->node);
+		mutex_unlock(&nv->lock);
 		mutex_unlock(&nv->mm_lock);
-
-		if (alive)
-			drm_dev_exit(idx);
 	}
 
 	drm_gem_object_release(gem);
@@ -108,6 +138,8 @@ static int nv11_bo_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
 	resource_size_t phys;
 	pgprot_t prot = vm_get_page_prot(vma->vm_flags);
 
+	if (READ_ONCE(nv->halted))
+		return -ENODEV;
 	/* Copy-on-write makes no sense for device memory. */
 	if (!(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
@@ -277,7 +309,8 @@ int nv11_gem_new_ioctl(struct drm_device *drm, void *data, struct drm_file *file
 	}
 	size = PAGE_ALIGN(size);
 
-	if (!drm_dev_enter(drm, &idx))
+	/* Keeps VRAM and the GART there until the buffer is cleared and bound. */
+	if (!nv11_hw_enter(nv, &idx))
 		return -ENODEV;
 
 	bo = nv11_bo_alloc(nv, args->domain, size);
@@ -314,7 +347,7 @@ int nv11_gem_new_ioctl(struct drm_device *drm, void *data, struct drm_file *file
 put:
 	drm_gem_object_put(&bo->base);	/* the handle holds its own reference */
 exit:
-	drm_dev_exit(idx);
+	nv11_hw_exit(nv, idx);
 	return ret;
 }
 

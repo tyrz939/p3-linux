@@ -113,7 +113,8 @@ static int sw_open(cel_device *dev, const cel_device_desc *desc)
 {
 	uint32_t vram = CEL_ALIGN(desc->sw_vram_size ? desc->sw_vram_size : 32u << 20, 2 * PAGE);
 	uint32_t agp = CEL_ALIGN(desc->sw_agp_size ? desc->sw_agp_size : 32u << 20, PAGE);
-	uint32_t push = CEL_ALIGN(desc->push_size ? desc->push_size : 1u << 20, PAGE);
+	uint32_t push = CEL_ALIGN(desc->push_size ? CEL_MAX(desc->push_size, CEL_MIN_PUSH_SIZE) :
+						    1u << 20, PAGE);
 	struct sw_device *sw;
 
 	if (vram > 0x10000000u || agp > 0x10000000u || push > agp)
@@ -190,6 +191,7 @@ static int sw_submit(cel_device *dev, const struct cel_stream *s, uint32_t fence
 	uint64_t pixels = sw->gpu.raster.pixels, fragments = sw->gpu.raster.fragments;
 	int err = cel_ring_submit(&sw->ring, s->dw, s->n, fence);
 
+	dev->unfenced |= sw->ring.broken;
 	dev->stats.pixels += sw->gpu.raster.pixels - pixels;
 	dev->stats.fragments += sw->gpu.raster.fragments - fragments;
 	return sw->gpu.fault[0] ? sw_check(dev) : err;

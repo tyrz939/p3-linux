@@ -208,20 +208,17 @@ static struct pm_pass_stat *this_pass(struct pm_app *a)
 	return &a->pass[a->num_passes - 1];
 }
 
-static void check_stream(struct pm_app *a)
+/* The library checks every stream it is given; pass on what it found. */
+static void note_issues(struct pm_app *a)
 {
-	cel_validation v;
-	const uint32_t *dw;
-	size_t n;
+	const cel_validation *v = cel_cmdbuf_validation(a->cb);
 
-	dw = cel_cmdbuf_words(a->cb, &n);
-	cel_validate_pushbuf(a->dev, dw, n, &v);
 	a->streams_checked++;
-	a->issues += v.errors + v.warnings;
-	for (uint32_t i = 0; i < v.num_issues; i++)
+	a->issues += v->errors + v->warnings;
+	for (uint32_t i = 0; i < v->num_issues; i++)
 		fprintf(stderr, "p3mark: %s in pass \"%s\", dword %u: %s\n",
-			v.issue[i].warning ? "warning" : "error",
-			a->pass[a->num_passes - 1].name, v.issue[i].dword, v.issue[i].text);
+			v->issue[i].warning ? "warning" : "error",
+			this_pass(a)->name, v->issue[i].dword, v->issue[i].text);
 }
 
 /* Hand over what the pass recorded; fenced only at the end of the frame. */
@@ -231,6 +228,7 @@ static void close_pass(struct pm_app *a, bool last)
 	cel_frame_stats st;
 	double start;
 	size_t n;
+	bool ok;
 
 	a->in_pass = false;
 	if (cel_cmdbuf_error(a->cb))
@@ -238,11 +236,12 @@ static void close_pass(struct pm_app *a, bool last)
 	cel_cmdbuf_words(a->cb, &n);
 	p->push_bytes = (double)n * 4;
 	start = pm_now_ms();
-	if (a->validate)
-		check_stream(a);
 	if (last)
 		a->half_fence[a->frame & 1] = cel_submit(a->cb);
-	if (last ? !a->half_fence[a->frame & 1] : cel_flush(a->cb) != 0)
+	ok = last ? a->half_fence[a->frame & 1] != 0 : !cel_flush(a->cb);
+	if (a->validate)
+		note_issues(a);
+	if (!ok)
 		pm_die(a, "submit of pass \"%s\"", p->name);
 	if (a->profile && !last && cel_wait_idle(a->dev))
 		pm_die(a, "waiting for pass \"%s\"", p->name);
@@ -293,6 +292,7 @@ void pm_pass(struct pm_app *a, const char *name, uint32_t flags, float tex_bytes
 		cel_set_target(a->cb, a->rt);
 		a->scissored = false;
 		a->bound = NULL;
+		a->in_effect = NULL;
 		a->lit = false;
 		a->num_lights = a->num_points = 0;
 		a->attr_agp = false;
@@ -365,8 +365,23 @@ void pm_copy(struct pm_app *a, cel_buffer *dst, uint32_t dst_offset, uint32_t sr
 
 void pm_bind(struct pm_app *a, const struct pm_state *s)
 {
+	if (a->in_effect == s)
+		return;
 	cel_bind(a->cb, s->s);
+	a->in_effect = s;
 	a->lit = s->lit;
+}
+
+void pm_stencil(struct pm_app *a, const cel_stencil *st)
+{
+	cel_set_stencil(a->cb, st);
+	a->in_effect = NULL;
+}
+
+void pm_combiner_colors(struct pm_app *a, uint32_t color0, uint32_t color1)
+{
+	cel_set_combiner_colors(a->cb, color0, color1);
+	a->in_effect = NULL;
 }
 
 void pm_lights(struct pm_app *a, uint32_t n, const cel_light *l)

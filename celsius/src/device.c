@@ -14,8 +14,12 @@ bool cel_stream_reserve(struct cel_stream *s, size_t n)
 
 	if (s->err)
 		return false;
-	if (s->n + n <= s->cap)
+	if (n <= s->cap - s->n)
 		return true;
+	if (n > SIZE_MAX / (2 * sizeof(*dw)) - s->n) {	/* 32-bit hosts */
+		s->err = -ENOMEM;
+		return false;
+	}
 	cap = CEL_MAX(s->cap * 2, CEL_MAX(s->n + n, (size_t)1024));
 	dw = realloc(s->dw, cap * sizeof(*dw));
 	if (!dw) {
@@ -86,14 +90,51 @@ static int ring_make_room(struct cel_ring *r, uint32_t need)
 		return 0;
 	for (;;) {
 		int err;
+		uint32_t get = r->get(r);
 
-		r->cached_get = r->get(r);
-		if (ring_fits(r, need))
-			return 0;
+		/* A GPU that fetches from elsewhere promises no space at all. */
+		if (get < r->size) {
+			r->cached_get = get;
+			if (ring_fits(r, need))
+				return 0;
+		}
 		err = r->stall(r);
 		if (err)
 			return err;
 	}
+}
+
+/* Copy one chunk, and the fence if there is one, and show it to the GPU. */
+static int ring_push(struct cel_ring *r, const uint32_t *dw, uint32_t len, uint32_t fence)
+{
+	int err = ring_make_room(r, len + (fence ? 2 : 0));
+
+	if (err)
+		return err;
+	if (len)
+		memcpy(&r->map[r->cur], dw, len * sizeof(*dw));
+	r->cur += len;
+	if (fence) {
+		r->map[r->cur++] = NV06C_METHOD_INC(SUBCH_3D, NV06E_SET_REFERENCE, 1);
+		r->map[r->cur++] = fence;
+	}
+	r->kick(r, r->cur);
+	return 0;
+}
+
+/* Where the chunk that starts at pos ends: before the first packet that is too much. */
+static size_t chunk_end(const uint32_t *dw, size_t n, size_t pos, uint32_t max)
+{
+	size_t end = pos;
+
+	while (end < n) {
+		size_t next = end + 1 + NV06C_METHOD_COUNT(dw[end]);
+
+		if (next - pos > max)
+			break;
+		end = next;
+	}
+	return end;
 }
 
 int cel_ring_submit(struct cel_ring *r, const uint32_t *dw, size_t n, uint32_t fence)
@@ -103,41 +144,34 @@ int cel_ring_submit(struct cel_ring *r, const uint32_t *dw, size_t n, uint32_t f
 	 * is at least half of it. That has to do for a chunk and the fence.
 	 */
 	const uint32_t max_chunk = r->size / 2 - 4;
-	size_t pos = 0;
 
-	do {
-		size_t end = pos;
-		uint32_t len, tail;
+	if (r->broken)
+		return -EIO;
+	if (n <= max_chunk)
+		return n || fence ? ring_push(r, dw, (uint32_t)n, fence) : 0;
+
+	/*
+	 * A chunk may end between BEGIN and END, so once the first one is out,
+	 * the others have to follow. Find out now if any of them cannot.
+	 */
+	for (size_t at = 0, next; at < n; at = next) {
+		next = at + 1 + NV06C_METHOD_COUNT(dw[at]);
+		if (next > n)
+			return -EINVAL;
+		if (next - at > max_chunk)
+			return -E2BIG;
+	}
+	for (size_t pos = 0, end; pos < n; pos = end) {
 		int err;
 
-		while (end < n) {
-			size_t next = end + 1 + NV06C_METHOD_COUNT(dw[end]);
-
-			if (next > n)
-				return -EINVAL;
-			if (next - pos > max_chunk)
-				break;
-			end = next;
-		}
-		if (end == pos && end < n)
-			return -E2BIG;
-		len = (uint32_t)(end - pos);
-		tail = end == n && fence ? 2 : 0;
-		if (!(len + tail))
-			return 0;
-		err = ring_make_room(r, len + tail);
-		if (err)
+		end = chunk_end(dw, n, pos, max_chunk);
+		err = ring_push(r, &dw[pos], (uint32_t)(end - pos), end == n ? fence : 0);
+		if (err) {
+			/* Only a dead GPU stops here. What it got makes no sense alone. */
+			r->broken = pos > 0;
 			return err;
-		if (len)
-			memcpy(&r->map[r->cur], &dw[pos], len * sizeof(*dw));
-		r->cur += len;
-		if (tail) {
-			r->map[r->cur++] = NV06C_METHOD_INC(SUBCH_3D, NV06E_SET_REFERENCE, 1);
-			r->map[r->cur++] = fence;
 		}
-		r->kick(r, r->cur);
-		pos = end;
-	} while (pos < n);
+	}
 	return 0;
 }
 
@@ -304,17 +338,26 @@ int cel_wait_fence(cel_device *dev, uint32_t fence, int64_t timeout_ns)
 	return dev->ops->wait(dev, fence, timeout_ns);
 }
 
-int cel_wait_idle(cel_device *dev)
+int cel_device_last_fence(cel_device *dev, uint32_t *fence)
 {
 	if (dev->unfenced) {	/* put a fence behind what cel_flush() sent */
-		uint32_t none = 0, fence;
+		uint32_t none = 0;
 		const struct cel_stream empty = { .dw = &none };
-		int err = submit_stream(dev, &empty, &fence);
 
-		if (err)
-			return err;
+		return submit_stream(dev, &empty, fence);
 	}
-	return dev->fence ? cel_wait_fence(dev, dev->fence, -1) : 0;
+	*fence = dev->fence;
+	return 0;
+}
+
+int cel_wait_idle(cel_device *dev)
+{
+	uint32_t fence;
+	int err = cel_device_last_fence(dev, &fence);
+
+	if (err)
+		return err;
+	return fence ? cel_wait_fence(dev, fence, -1) : 0;
 }
 
 void cel_get_stats(const cel_device *dev, cel_frame_stats *stats)

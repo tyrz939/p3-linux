@@ -174,6 +174,17 @@ int cel_target_read_depth(cel_target *t, uint32_t *depth, uint8_t *stencil)
 
 /* ---------------------------------------------------------- image files */
 
+/* Pixels at bpp bytes each. False: more than an image or this host can have. */
+static bool image_size(uint32_t w, uint32_t h, uint32_t bpp, uint32_t *bytes)
+{
+	const uint32_t max = INT32_MAX - 1024;	/* leave room for headers */
+
+	if (!w || !h || w > max / bpp || h > max / (w * bpp))
+		return false;
+	*bytes = w * h * bpp;
+	return true;
+}
+
 struct writer {
 	FILE *f;
 	uint32_t crc, adler_a, adler_b;
@@ -206,8 +217,12 @@ static int finish(FILE *f)
 
 int cel_write_ppm(const char *path, uint32_t w, uint32_t h, const uint32_t *argb)
 {
-	FILE *f = fopen(path, "wb");
+	uint32_t bytes;
+	FILE *f;
 
+	if (!image_size(w, h, sizeof(*argb), &bytes))
+		return -EINVAL;
+	f = fopen(path, "wb");
 	if (!f)
 		return -errno;
 	fprintf(f, "P6\n%u %u\n255\n", w, h);
@@ -222,14 +237,18 @@ int cel_write_ppm(const char *path, uint32_t w, uint32_t h, const uint32_t *argb
 
 int cel_write_bmp(const char *path, uint32_t w, uint32_t h, const uint32_t *argb)
 {
-	uint32_t bytes = w * h * 4;
+	uint32_t bytes = 0;
+	const bool ok = image_size(w, h, 4, &bytes);
 	uint8_t hdr[54] = { 'B', 'M' };
 	const uint32_t field[][2] = {	/* offset, value */
 		{ 2, 54 + bytes }, { 10, 54 }, { 14, 40 }, { 18, w }, { 22, 0u - h },
 		{ 26, 32u << 16 | 1 }, { 34, bytes }, { 38, 2835 }, { 42, 2835 },
 	};
-	FILE *f = fopen(path, "wb");
+	FILE *f;
 
+	if (!ok)
+		return -EINVAL;
+	f = fopen(path, "wb");
 	if (!f)
 		return -errno;
 	for (size_t i = 0; i < CEL_ARRAY_SIZE(field); i++)
@@ -246,12 +265,15 @@ int cel_write_png(const char *path, uint32_t w, uint32_t h, const uint32_t *argb
 	static const uint8_t magic[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
 	static const uint8_t ihdr_tail[5] = { 8, 2, 0, 0, 0 };	/* 8-bit RGB */
 	static const uint8_t zlib_hdr[2] = { 0x78, 0x01 };
-	uint32_t row = 1 + w * 3;
+	const uint32_t max_width = (65535 - 1) / 3;	/* a row per stored block */
 	struct writer wr = { .adler_a = 1 };
+	uint32_t row, bytes;
 	uint8_t *line;
 
-	if (row > 65535)
+	/* The second limit is that of a PNG chunk's length. */
+	if (w > max_width || !image_size(w, h, 4, &bytes) || h > (INT32_MAX - 6) / (6 + w * 3))
 		return -EINVAL;
+	row = 1 + w * 3;
 	line = malloc(row);
 	if (!line)
 		return -ENOMEM;

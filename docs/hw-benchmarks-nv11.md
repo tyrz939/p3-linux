@@ -71,6 +71,34 @@ after `demos/p3mark` was reworked along the findings above. FPS; the GPU logged 
 `--bpp 16` is new. It has no stencil, so scene 2 has no shadows there and its figures do not compare with
 32 bit. `--profile` drains the GPU after every pass and prints the time each one took.
 
+### Pipelined presentation
+
+Also on 30 December 2026: `cel_display_present()` no longer drains the GPU before a flip. It queues the frame
+in a third buffer and shows the one before, whose fence is all it waits for. In the same step, scenes 2 and 4
+lost redundant CPU work. "before" is the "after" of the table above; "after" ran 15 s per scene, except
+800x600x16 and 1024x768x16, which ran 120 frames.
+
+| mode | build | 1 water | 2 DOT3 | 3 chrome | 4 portal | score |
+|---|---|---:|---:|---:|---:|---:|
+| 640x480x32 | before | 66.2 | 39.6 | 78.0 | 52.8 | 5732 |
+| | after | 67.7 | 40.3 | 79.0 | 53.6 | 5830 |
+| 800x600x32 | before | 50.5 | 26.6 | 63.3 | 37.3 | 4218 |
+| | after | 51.4 | 27.0 | 63.8 | 37.6 | 4271 |
+| 1024x768x32 | before | 35.3 | 16.5 | 46.2 | 24.4 | 2848 |
+| | after | 35.8 | 16.8 | 46.3 | 24.4 | 2869 |
+| 640x480x16 | before | 79.0 | 66.3 | 89.8 | 68.6 | 7538 |
+| | after | 81.3 | 67.3 | 91.2 | 69.9 | 7683 |
+| 800x600x16 | after | 64.8 | 47.0 | 77.7 | 51.8 | 5916 |
+| 1024x768x16 | after | 48.1 | 30.9 | 60.5 | 35.6 | 4228 |
+| 640x480x32, `--vsync` | before | 60.0 | 30.0 | 60.0 | 30.0 | 4242 |
+| | after | 60.0 | 40.2 | 60.0 | 53.6 | 5278 |
+
+- **Without vsync there is little to win**, 1 to 2 %: every scene is limited by the GPU, and the CPU was already
+  recording while it worked. **With vsync it is 24 %**: two buffers round a frame up to whole refreshes.
+- The price is one more frame of latency and a third colour buffer.
+- CPU time to build a frame: scene 2 from 1.95 to 1.51 ms (vectors to the eye once per vertex, not once per
+  light), scene 4 from 1.69 to 1.27 ms (the ribbons share one path; states already in effect are not sent again).
+
 Two things the microbenchmarks above did not show:
 
 - **Strips need their rows walked in the right direction.** Blocks of 7 quads fit the 16-entry FIFO only
