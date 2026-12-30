@@ -66,6 +66,18 @@ if [ -f "$REPO_DIR/demos/p3mark/p3mark-p3" ]; then
   chmod 755 "$TARGET_DIR/usr/bin/p3mark"
 fi
 
+if [ -f "$REPO_DIR/demos/rt93-player/rt93-player-p3" ]; then
+  mkdir -p "$TARGET_DIR/usr/bin"
+  cp -f "$REPO_DIR/demos/rt93-player/rt93-player-p3" "$TARGET_DIR/usr/bin/rt93-player"
+  chmod 755 "$TARGET_DIR/usr/bin/rt93-player"
+fi
+
+if [ -f "$REPO_DIR/tools/p3sysbench/p3sysbench-p3" ]; then
+  mkdir -p "$TARGET_DIR/usr/bin"
+  cp -f "$REPO_DIR/tools/p3sysbench/p3sysbench-p3" "$TARGET_DIR/usr/bin/p3sysbench"
+  chmod 755 "$TARGET_DIR/usr/bin/p3sysbench"
+fi
+
 # 6. Ensure executable bits on overlay init scripts & /usr/sbin helpers
 chmod +x "$TARGET_DIR/etc/init.d/S01remount-noatime"
 chmod +x "$TARGET_DIR/etc/init.d/S99p3-ready"

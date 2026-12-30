@@ -6,7 +6,7 @@ set -euo pipefail
 
 # SSE2 instructions with their own mnemonic ...
 sse2='(addsd|subsd|mulsd|divsd|sqrtsd|minsd|maxsd|addpd|subpd|mulpd|divpd|sqrtpd|minpd|maxpd'
-sse2+='|movapd|movupd|movhpd|movlpd|movmskpd|movntpd|movntdq|movnti|movdqa|movdqu|movsd|movdq2q|movq2dq'
+sse2+='|movapd|movupd|movhpd|movlpd|movmskpd|movntpd|movntdq|movnti|maskmovdqu|movdqa|movdqu|movsd|movdq2q|movq2dq'
 sse2+='|cvt(t?sd2si|si2sd|ss2sd|sd2ss|t?pd2pi|pi2pd|pd2ps|ps2pd|t?pd2dq|dq2pd|t?ps2dq|dq2ps)l?'
 sse2+='|u?comisd|cmp[a-z]*[sp]d|andn?pd|x?orpd|shufpd|unpck[hl]pd|paddq|psubq|pmuludq'
 sse2+='|punpck[hl]qdq|pshufd|pshuf[hl]w|ps[lr]ldq|lfence|mfence|clflush)'
